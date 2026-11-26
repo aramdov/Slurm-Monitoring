@@ -146,7 +146,7 @@ function fmtWait(h) {
 function buildDatasets(userMap) {
   return state.allUsers
     .filter(u => state.visibleUsers.has(u))
-    .map(u => {
+    .map((u, index) => {
       const color = state.userColors[u] || '#888';
       const { buckets, bucket_durations_ms, bucket_size_ms } = state.data;
       const data = (userMap[u] || []).map((y, i) => ({ x: buckets[i], y }));
@@ -156,11 +156,12 @@ function buildDatasets(userMap) {
         if (duration > 0) data.push({ x: buckets[last] + duration, y: data[last].y });
       }
       return { label: u, data,
-        fill: true,
+        fill: index === 0 ? 'origin' : index - 1,
         borderColor: color,
         backgroundColor: hexToRgba(color, 1.0),
         borderWidth: 1,
         pointRadius: 0,
+        tension: 0,
         stepped: 'before',
         stack: 'stack',
       };
@@ -168,25 +169,23 @@ function buildDatasets(userMap) {
 }
 
 function buildCapacityDatasets(resource) {
-  const points = state.data.capacity_points || [];
-  return [
-    [resource, 'Installed capacity', '#e4e4e7', []],
-    [`drained_${resource}`, 'Installed minus draining / drained', '#fbbf24', [6, 4]],
-    [`down_${resource}`, 'Installed minus down / unavailable', '#f87171', [3, 4]],
-  ].filter(([key], i) => i === 0 || points.some(p => p[key] > 0))
-    .map(([key, label, color, dash]) => ({
-      label,
-      data: points.map(p => {
-        const installed = p[resource];
-        if (key === resource) return { x: p.timestamp_ms, y: installed };
-        const reduction = p[key] ?? 0;
-        return { x: p.timestamp_ms, y: installed == null ? null : installed - reduction, reduction };
-      }),
-      isCapacity: true, fill: false, borderColor: color, borderDash: dash,
-      // Chart.js "before" holds the previous value until the next timestamp.
-      borderWidth: 2, pointRadius: 0, stepped: 'before', spanGaps: false,
-      stack: key, order: key === resource ? -11 : -10,
-    }));
+  // Use the same time buckets as allocation. Dense report-expiry transitions
+  // otherwise draw many adjacent vertical strokes that look like a filled area.
+  const points = state.data.buckets.map((x, i) => ({
+    x, y: state.data.capacity_buckets?.[`available_${resource}`]?.[i] ?? null,
+  }));
+  if (points.length) {
+    const last = points.length - 1;
+    points.push({x: points[last].x + (state.data.bucket_durations_ms?.[last] ?? state.data.bucket_size_ms), y: points[last].y});
+  }
+  return [{
+    label: 'Available',
+    data: points,
+    isCapacity: true, fill: false, borderColor: '#22d3ee',
+    backgroundColor: 'transparent', yAxisID: 'capacity',
+    borderWidth: 2, pointRadius: 0, stepped: 'before', spanGaps: false,
+    stack: `available_${resource}`, order: -10,
+  }];
 }
 
 function resourceHours(values, data = state.data) {
@@ -194,9 +193,9 @@ function resourceHours(values, data = state.data) {
     sum + value * (data.bucket_durations_ms?.[i] ?? data.bucket_size_ms) / 3_600_000, 0);
 }
 
-function installedHours(resource) {
-  if (!state.data.capacity_coverage_complete) return null;
-  return state.data[resource === 'gpus' ? 'installed_gpu_hours' : 'installed_cpu_hours'];
+function reportingHours(resource) {
+  if (!state.data.reporting_coverage_complete) return null;
+  return state.data['available_' + resource + '_hours'];
 }
 
 function allocationPercent(hours, available) {
@@ -204,7 +203,7 @@ function allocationPercent(hours, available) {
 }
 
 function chartMaximum(resource, userMap) {
-  const points = (state.data.capacity_points || []).map(p => p[resource] || 0);
+  const points = (state.data.capacity_points || []).map(p => p[`available_${resource}`] || 0);
   const allocations = state.data.buckets.map((_, i) =>
     Object.values(userMap).reduce((sum, values) => sum + (values[i] || 0), 0));
   return Math.max(1, ...points, ...allocations);
@@ -247,22 +246,17 @@ function makeChartOptions(yMax, resource) {
         footerFont: { ...fontOpts, weight: '600' },
         callbacks: {
           label(ctx) {
-            if (ctx.raw?.reduction != null) {
-              if (ctx.raw.reduction === 0 || ctx.parsed.y == null) return null;
-              return ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)} (−${ctx.raw.reduction})`;
-            }
-            if (ctx.parsed.y === 0) return null;
+            if (ctx.parsed.y === 0 && !(ctx.dataset.isCapacity && ctx.dataset.label === 'Available')) return null;
             return ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}`;
           },
           footer(items) {
             const allocations = items.filter(i => !i.dataset.isCapacity);
             if (!allocations.length) return '';
             const total = allocations.reduce((s, i) => s + i.parsed.y, 0);
-            const index = Math.min(allocations[0].dataIndex, state.data.buckets.length - 1);
-            const available = state.data.capacity_buckets?.[resource]?.[index];
+            const available = state.data.capacity_buckets?.[`available_${resource}`]?.[allocations[0].dataIndex];
             return available > 0
               ? `Allocated: ${total.toFixed(1)} / ${available.toFixed(1)} (${(100 * total / available).toFixed(1)}%)`
-              : `Allocated: ${total.toFixed(1)}; capacity unknown`;
+              : available === 0 ? `Allocated: ${total.toFixed(1)} / 0 available` : `Allocated: ${total.toFixed(1)}; availability unknown`;
           },
         },
       },
@@ -294,6 +288,10 @@ function makeChartOptions(yMax, resource) {
         ticks: { color: tickColor, font: fontOpts, callback: value => allocationTickFormat.format(value) },
         grid: { color: gridColor },
       },
+      capacity: {
+        type: 'linear', display: false, stacked: false,
+        min: 0, max: yMax,
+      },
     },
   };
 }
@@ -310,6 +308,7 @@ function renderCharts() {
     state.gpuChart.data.datasets = gpuDatasets;
     state.gpuChart.data.labels = data.buckets;
     state.gpuChart.options.scales.y.max = gpuMax;
+    state.gpuChart.options.scales.capacity.max = gpuMax;
     state.gpuChart.update();
   } else {
     state.gpuChart = new Chart(
@@ -322,6 +321,7 @@ function renderCharts() {
     state.cpuChart.data.datasets = cpuDatasets;
     state.cpuChart.data.labels = data.buckets;
     state.cpuChart.options.scales.y.max = cpuMax;
+    state.cpuChart.options.scales.capacity.max = cpuMax;
     state.cpuChart.update();
   } else {
     state.cpuChart = new Chart(
@@ -351,13 +351,13 @@ function updateChartsVisibility() {
 
 function renderMetrics() {
   const { data, visibleUsers } = state;
-  const totalAvailGPU = installedHours('gpus');
+  const totalAvailGPU = reportingHours('gpus');
   const usedGPU = [...visibleUsers].reduce((s, u) => {
     return s + resourceHours(data.users[u]);
   }, 0);
   const gpuPct = allocationPercent(usedGPU, totalAvailGPU);
 
-  const totalAvailCPU = installedHours('cpus');
+  const totalAvailCPU = reportingHours('cpus');
   const usedCPU = [...visibleUsers].reduce((s, u) => {
     return s + resourceHours(data.cpu_users[u]);
   }, 0);
@@ -372,11 +372,9 @@ function renderMetrics() {
     `<span>${fmtHours(usedCPU)}</span><span class="hours-sep">/ ${totalAvailCPU == null ? '—' : fmtHours(totalAvailCPU)}</span><span class="hours-unit">CPU-hours</span>`;
   const note = document.getElementById('capacity-note');
   const from = data.capacity_known_from_ms;
-  note.textContent = data.capacity_coverage_complete
-    ? ''
-    : from == null
-      ? 'Historical capacity is unknown for this range; percentages are unavailable.'
-      : `Capacity history starts ${new Date(from).toLocaleString()}. Select a range after that time for percentages; earlier capacity is unknown.`;
+  note.textContent = data.reporting_coverage_complete
+    ? 'Allocation = allocated / available over the selected period.'
+    : 'Availability is unknown before ' + (data.reporting_known_from_ms ? new Date(data.reporting_known_from_ms).toLocaleString() : 'collection began') + '; allocation percentages are unavailable for this range.';
 }
 
 // ── Wait time chart & metrics ─────────────────────────────────
@@ -435,7 +433,8 @@ function renderQueueChart() {
             return interval ? formatDate.formatRange(new Date(interval.startTime), new Date(interval.endTime)) : '';
           },
           label(ctx) {
-            return ctx.parsed.y == null ? null : `${ctx.dataset.label}: ${formatCount.format(ctx.parsed.y)} ${unit}`;
+            if (ctx.parsed.y === 0 && !(ctx.dataset.isCapacity && ctx.dataset.label === 'Available')) return null;
+            return ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}`;
           },
           footer(items) {
             const interval = items[0]?.raw;
@@ -502,8 +501,8 @@ function renderSidebar(filter = '') {
   const list = document.getElementById('user-list');
   if (!data) return;
 
-  const totalAvailGPU = installedHours('gpus');
-  const totalAvailCPU = installedHours('cpus');
+  const totalAvailGPU = reportingHours('gpus');
+  const totalAvailCPU = reportingHours('cpus');
 
   const lf = filter.toLowerCase();
   const filtered = filter ? allUsers.filter(u => u.toLowerCase().includes(lf)) : allUsers;

@@ -6,7 +6,7 @@
   <base href="./" />
   <title>Slurm – Usage History</title>
   <link rel="stylesheet" href="style.css" />
-  <link rel="stylesheet" href="usage.css?v=capacity-history-1" />
+  <link rel="stylesheet" href="usage.css?v=github-e6baf9b-20261126" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/luxon@3/build/global/luxon.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-luxon@1/dist/chartjs-adapter-luxon.umd.min.js"></script>
@@ -51,16 +51,14 @@
     <main class="usage-main">
       <div class="capacity-context">
         <div class="capacity-legend">
-          <span><i class="capacity-key installed-key"></i>Installed capacity</span>
-          <span><i class="capacity-key drained-key"></i>Installed minus draining / drained</span>
-          <span><i class="capacity-key down-key"></i>Installed minus down / unavailable</span>
+          <span><i class="capacity-key" style="border-color:#22d3ee"></i>Available</span>
         </div>
         <div id="capacity-note" role="status"></div>
       </div>
       <!-- GPU section -->
       <div class="hero-block">
         <div class="hero-left">
-          <div class="hero-label"><span class="accent-dot gpu-dot"></span>GPU</div>
+          <div class="hero-label"><span class="accent-dot gpu-dot"></span>GPU allocation</div>
           <div class="hero-pct" id="gpu-util-pct">—%</div>
           <div class="hero-hours" id="gpu-util-hours"></div>
         </div>
@@ -72,7 +70,7 @@
       <!-- CPU section -->
       <div class="hero-block">
         <div class="hero-left">
-          <div class="hero-label"><span class="accent-dot cpu-dot"></span>CPU</div>
+          <div class="hero-label"><span class="accent-dot cpu-dot"></span>CPU allocation</div>
           <div class="hero-pct" id="cpu-util-pct">—%</div>
           <div class="hero-hours" id="cpu-util-hours"></div>
         </div>
@@ -168,6 +166,6 @@
   <datalist id="known-users-list"></datalist>
 
   <script src="pending-age.js?v=queue-age-2"></script>
-  <script src="usage.js?v=queue-age-1"></script>
+  <script src="usage.js?v=github-e6baf9b-20261126"></script>
 </body>
 </html>
