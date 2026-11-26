@@ -7,6 +7,8 @@ import re
 import subprocess
 import threading
 import time
+
+import slurm
 from functools import wraps
 
 from flask import Flask, jsonify, request, send_from_directory
@@ -14,6 +16,7 @@ from flask import Flask, jsonify, request, send_from_directory
 import config
 import history
 from disk import fetch_disk_usage
+from jobstats_web import bp as jobstats_bp
 from slurm import (
     build_job_settings_command,
     fetch_jobs, fetch_node_capacities, fetch_node_states, fetch_nodes, fetch_partitions,
@@ -21,6 +24,7 @@ from slurm import (
 )
 
 app = Flask(__name__, static_folder="static", static_url_path="")
+app.register_blueprint(jobstats_bp)
 
 
 def admin_required(fn):
@@ -108,6 +112,13 @@ def api_job_gpu(job_id):
     submit = request.args.get("submit", type=int)
     if submit is None:
         return jsonify({"error": "Missing submit timestamp"}), 400
+    if config.GPU_SOURCE == "prometheus":
+        import prom_gpu
+        job = history.get_job(config.HISTORY_DB_PATH, job_id, submit)
+        try:
+            return jsonify(prom_gpu.get_gpu_trend(job, int(time.time() * 1000)))
+        except prom_gpu.PrometheusError:
+            return jsonify({"error": "Prometheus unavailable"}), 503
     return jsonify(history.get_gpu_trend(config.HISTORY_DB_PATH, job_id, submit,
                                          per_gpu=request.args.get("per_gpu") == "1"))
 
@@ -186,7 +197,11 @@ def api_jobs():
     
     # Read from DB
     jobs = history.get_jobs_in_window(config.HISTORY_DB_PATH, from_ms, to_ms)
-    history.get_gpu_metrics(config.HISTORY_DB_PATH, jobs, int(time.time() * 1000))
+    if config.GPU_SOURCE == "prometheus":
+        import prom_gpu
+        prom_gpu.get_gpu_metrics(jobs, int(time.time() * 1000))
+    else:
+        history.get_gpu_metrics(config.HISTORY_DB_PATH, jobs, int(time.time() * 1000))
     meta = history.get_latest_meta(config.HISTORY_DB_PATH)
     
     return jsonify({
@@ -237,6 +252,51 @@ def api_pending_age():
     if group_by not in ("user", "project", "unit"):
         group_by = "user"
     return jsonify(history.get_pending_age_buckets(config.HISTORY_DB_PATH, from_ms, to_ms, group_by))
+
+
+@app.route("/api/waiting")
+def api_waiting():
+    """People waiting 2h+/24h+ on a sample grid. Params: from, to (ms), tz_offset_min (JS sign)."""
+    from_ms = request.args.get("from", type=int)
+    to_ms = request.args.get("to", type=int)
+    if from_ms is None or to_ms is None or from_ms >= to_ms:
+        return jsonify({"error": "A valid from/to range is required"}), 400
+    tz_offset_min = request.args.get("tz_offset_min", default=0, type=int)
+    tz_offset_min = max(-840, min(720, tz_offset_min))
+    data = history.get_waiting_people(config.HISTORY_DB_PATH, from_ms, to_ms, tz_offset_min)
+    data["rules"]["cap_drift"] = _cap_drift(config.waiting_cap_history()[-1]["caps"])
+    return jsonify(data)
+
+
+_live_caps_cache: dict = {}
+_LIVE_CAPS_TTL_S = 600
+
+
+def _cap_drift(configured: dict) -> list | None:
+    """QOS whose live sacctmgr GPU cap differs from the newest configured period. None if unknown."""
+    now = time.time()
+    if not _live_caps_cache or now - _live_caps_cache["at"] > _LIVE_CAPS_TTL_S:
+        _live_caps_cache.update(at=now, caps=slurm.get_qos_gpu_caps())
+    live = _live_caps_cache["caps"]
+    if live is None:
+        return None
+    drift = []
+    for qos in sorted(live):
+        if qos not in configured:
+            drift.append({"qos": qos, "configured": "not listed", "live": live[qos]})
+        elif configured[qos] != live[qos]:
+            drift.append({"qos": qos, "configured": configured[qos], "live": live[qos]})
+    return drift
+
+
+@app.route("/api/waiting/explain")
+def api_waiting_explain():
+    """One person's pending GPU jobs and the rule each one passed or failed. Params: user, t (ms, optional)."""
+    user = request.args.get("user", "").strip()
+    if not user:
+        return jsonify({"error": "user is required"}), 400
+    t_ms = request.args.get("t", type=int)
+    return jsonify(history.get_waiting_explain(config.HISTORY_DB_PATH, user, t_ms))
 
 
 @app.route("/api/wait")
@@ -494,7 +554,7 @@ def start_recorder():
 
 # Start one recorder in the serving process. Tests and maintenance imports can
 # explicitly suppress it to avoid creating a second collector.
-if not config.DISABLE_RECORDER:
+if not config.recorder_disabled():
     start_recorder()
 
 
