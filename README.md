@@ -45,6 +45,15 @@ retention. `SLURM_DASHBOARD_HOST`/`SLURM_DASHBOARD_PORT` configure the built-in
 Python server; Gunicorn uses its own `--bind`. Job history has no default expiry;
 aggregate disk samples retain 14 days and do not measure per-user disk usage.
 
+The `/jobstats` job page can draw time series for one job (GPU duty, SM, tensor,
+DRAM, GPU memory and power per GPU; CPU cores and RAM for the whole job) from a
+Prometheus that scrapes the jobstats exporters (`nvml_exporter`,
+`cgroup_exporter`, 30 s). Set `SLURM_DASHBOARD_PROMETHEUS_URL`, for example
+`http://127.0.0.1:9090`; unset, the page shows no time-series controls.
+`SLURM_DASHBOARD_PROMETHEUS_SELECTOR` adds label matchers to every query, for
+example `cluster="slurm"`. Queries run only when someone presses "Generate
+time-series plots", one request at a time, with a 10 s timeout per query.
+
 ## Install GPU exporters on nodes
 
 Start with **[the deployment guide](deploy/GPU_TELEMETRY_SETUP.md)**. It includes
@@ -133,6 +142,48 @@ The first invocation stages an estimate using `sacct` and reports the eligible
 records. `--apply` replaces only the derived queue accounting snapshot, leaving
 job history and live observations intact. Keep the projected records under
 the ignored `data/` directory.
+
+## Waiting people
+
+The Waiting people block counts people, not jobs. A person is waiting when
+they have a GPU job that has been eligible for at least 2 hours (or 24), shows
+a cluster-side pending reason (`Priority`, `Resources`, nodes down or
+unavailable, partition down or inactive), and would still fit under the
+per-user GPU cap of its QOS. Jobs held back by the person's own limits,
+dependencies, holds or array task limits are not counted. People blocked only
+by their own cap are listed in the table as "At own cap". The `rtx` partition
+is excluded. Full definition: `docs/superpowers/specs/2026-11-24-per-person-waiting-view.md`.
+
+The view samples the queue on a fixed grid (1 to 60 minutes, at most 3,000
+samples) and averages over recorded samples only. Times before the recorder
+saw the queue use the accounting import as a faded estimate (no pending
+reasons, default cap). Unrecorded times stay gaps. The table shows recorded
+hours only by default; a checkbox adds the estimated hours. Data:
+`GET /api/waiting?from=&to=&tz_offset_min=`. Click a person in the table to see
+their pending GPU jobs at the latest sample, with the Slurm reason and the rule
+each job passed or failed: `GET /api/waiting/explain?user=&t=` (`t` in ms,
+optional).
+
+Settings in `config.py`: `WAITING_THRESHOLDS_H`, `WAITING_QOS_GPU_CAP_HISTORY`
+and `WAITING_EXCLUDED_PARTITIONS`. The cap history is a dated list: each period
+holds the per-user GPU cap of every QOS and the cap for jobs of unknown QOS
+(`default_cap`), and applies from its `from` time until the next period. When a
+QOS cap changes, add a period; `sacctmgr list transactions` gives the time. The
+page compares the newest period with `sacctmgr -nP show qos format=name,maxtrespu`
+(cached 10 minutes) and shows a warning when they differ. The JSON env var
+`SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS` replaces the whole history with one
+undated caps dict. The recorder stores each job's QOS from this version on;
+older segments use the default cap.
+
+Read-only cross-check of one day against `sacct`, on a copy of the database:
+
+```bash
+.venv/bin/python scripts/check_waiting_against_sacct.py --db data/copy.db --day 2026-11-25 --tz-offset-min -240
+```
+
+It prints one line per hour with the number of waiting people (W) and of
+people with any 2h+ eligible GPU job in sacct (A), lists each difference with
+its cause, and exits non-zero on an unexplained one.
 
 ## Optional monitoring watchdog
 

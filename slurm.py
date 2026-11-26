@@ -1,4 +1,5 @@
 """Query Slurm (squeue/scontrol) and return job list for the dashboard."""
+import os
 import re
 import shlex
 import subprocess
@@ -6,7 +7,16 @@ from datetime import datetime
 from typing import Any
 
 
+import config
+
+_SLURM_COMMANDS = {"squeue", "sinfo", "scontrol", "sacct", "sacctmgr"}
+
+
 def _run(cmd: list[str], timeout: int = 30, require_success: bool = False) -> str:
+    # A host can carry a distro Slurm client older than the controller (BCM11:
+    # /usr/bin is 23.11, slurmctld 25.05). Let config pin the matching client.
+    if config.SLURM_BIN and cmd and cmd[0] in _SLURM_COMMANDS:
+        cmd = [os.path.join(config.SLURM_BIN, cmd[0]), *cmd[1:]]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         if require_success:
@@ -185,14 +195,16 @@ def fetch_jobs() -> list[dict[str, Any]]:
     """
     # Delimiter | to avoid splitting on spaces in job names.
     # %V submit, %S start, %e end, %m min memory (MB), %l time limit, %P partition, %r pending reason.
+    # %A is the raw job id (SLURM_JOB_ID): array task 382796_9 has its own raw id,
+    # and that is what node-side exporters label GPU series with.
     # %r is last because pending reasons are free text and get the split remainder.
-    fmt = "%i|%u|%j|%T|%S|%e|%V|%N|%C|%b|%m|%Q|%l|%P|%r"
+    fmt = "%i|%u|%j|%T|%S|%e|%V|%N|%C|%b|%m|%Q|%l|%P|%A|%r"
     out = _run(["squeue", "-h", "-a", "-o", fmt], require_success=True)
     jobs = []
     for line in out.splitlines():
         if not line.strip():
             continue
-        parts = line.split("|", 14)
+        parts = line.split("|", 15)
         if len(parts) < 12:
             continue
         job_id, user, job_name, state, start_s, end_s, submit_s, nodelist, cpus_s, gres, mem_s, priority_s = (
@@ -202,7 +214,8 @@ def fetch_jobs() -> list[dict[str, Any]]:
         )
         time_limit_s = parts[12].strip() if len(parts) > 12 else ""
         partition = parts[13].strip() if len(parts) > 13 else ""
-        pending_reason = parts[14].strip() if len(parts) > 14 else ""
+        raw_job_id = parts[14].strip() if len(parts) > 14 else ""
+        pending_reason = parts[15].strip() if len(parts) > 15 else ""
         try:
             job_id_int = int(job_id.split("_")[0])
         except ValueError:
@@ -263,6 +276,7 @@ def fetch_jobs() -> list[dict[str, Any]]:
             "array_task_count": array_tasks,
             "pending_reason": pending_reason,
             "partition": partition,
+            "raw_job_id": raw_job_id if raw_job_id.isdigit() else None,
         }
         jobs.append(job)
     _fill_gpus_from_scontrol(jobs)
@@ -282,7 +296,7 @@ def _fill_queue_details(jobs: list[dict[str, Any]]) -> None:
     out = _run(['scontrol', '-a', 'show', 'job', '-o'], require_success=True)
     details = {}
     for line in out.splitlines():
-        fields = dict(re.findall(r'(?:^|\s)(JobId|ArrayJobId|ArrayTaskId|SubmitTime|JobState|Reason|EligibleTime|Dependency|ReqTRES)=(\S+)', line))
+        fields = dict(re.findall(r'(?:^|\s)(JobId|ArrayJobId|ArrayTaskId|SubmitTime|JobState|Reason|EligibleTime|Dependency|QOS|ReqTRES)=(\S+)', line))
         if not fields.get('JobId'):
             continue
         identity = fields['JobId']
@@ -298,6 +312,7 @@ def _fill_queue_details(jobs: list[dict[str, Any]]) -> None:
         job['eligible_time'] = _parse_ts(fields.get('EligibleTime', ''))
         job['dependency'] = fields.get('Dependency')
         job['pending_reason'] = fields.get('Reason', job.get('pending_reason', ''))
+        job['qos'] = fields.get('QOS')
         if fields.get('ReqTRES'):
             resources = {}
             for token in fields['ReqTRES'].split(','):
@@ -426,6 +441,23 @@ def _parse_scontrol_time_field(val: str) -> int | None:
     if not v or v in ("Unknown", "N/A", "None"):
         return None
     return _parse_ts(v)
+
+
+_QOS_GPU_CAP_RE = re.compile(r"(?:^|,)gres/gpu=(\d+)(?:,|$)")
+
+
+def get_qos_gpu_caps() -> dict | None:
+    """Live per-user GPU cap by QOS from sacctmgr (MaxTRESPerUser gres/gpu). None if sacctmgr fails."""
+    out = _run(["sacctmgr", "-nP", "show", "qos", "format=name,maxtrespu"], timeout=10)
+    if not out:
+        return None
+    caps = {}
+    for line in out.splitlines():
+        name, _, tres = line.partition("|")
+        if name:
+            match = _QOS_GPU_CAP_RE.search(tres.strip())
+            caps[name.strip()] = int(match.group(1)) if match else None
+    return caps
 
 
 def get_job_final_info(job_id: str) -> tuple[str | None, int | None, int | None]:
