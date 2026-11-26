@@ -90,6 +90,13 @@ def waiting_cap_history():
     return parse_cap_history(WAITING_QOS_GPU_CAP_HISTORY)
 
 
-WAITING_DEFAULT_GPU_CAP = 35          # override's unknown-QOS cap
-WAITING_QOS_GPU_CAPS = parse_cap_history(WAITING_QOS_GPU_CAP_HISTORY)[-1]["caps"]  # newest, for old callers
-WAITING_EXCLUDED_PARTITIONS = ("rtx",)
+def _env_json(name, default):
+    raw = os.environ.get(name, "").strip()
+    return json.loads(raw) if raw else default
+
+
+# Override's unknown-QOS cap: a number, or JSON null for no cap.
+WAITING_DEFAULT_GPU_CAP = _env_json("SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP", 35)
+WAITING_QOS_GPU_CAPS = waiting_cap_history()[-1]["caps"]  # newest, for old callers
+# JSON list, e.g. [] on a cluster without a partition to leave out.
+WAITING_EXCLUDED_PARTITIONS = tuple(_env_json("SLURM_DASHBOARD_WAITING_EXCLUDED_PARTITIONS", ["rtx"]))
