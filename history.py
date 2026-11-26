@@ -98,6 +98,11 @@ def init_db(path: str):
                 source TEXT NOT NULL
             )
         """)
+        conn.execute("""CREATE TABLE IF NOT EXISTS node_reporting (
+            node TEXT NOT NULL, start_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+            gpus INTEGER NOT NULL, cpus INTEGER NOT NULL, grace_ms INTEGER NOT NULL,
+            PRIMARY KEY(node, start_ms)) WITHOUT ROWID""")
+        conn.execute("CREATE TABLE IF NOT EXISTS reporting_epoch (start_ms INTEGER NOT NULL)")
         # Migrations for existing databases
         existing = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         if "pending_reason" not in existing:
@@ -175,12 +180,25 @@ def upsert_jobs(db_path: str, jobs: list[dict[str, Any]], fetch_ts_ms: int,
                 
                 # Check if exists
                 cursor = conn.execute(
-                    "SELECT id FROM jobs WHERE job_id = ? AND submit_time_ms = ?",
+                    "SELECT id, start_time_ms, allocations_json FROM jobs WHERE job_id = ? AND submit_time_ms = ?",
                     (job_id, submit_time_ms)
                 )
                 row = cursor.fetchone()
                 
                 if row:
+                    # Slurm may clear NodeList while a job is completing. Keep
+                    # the last observed assignment for the same run. A pending
+                    # job or a different start belongs to a new allocation and
+                    # must never inherit the old node mapping.
+                    state = job.get("state", "").upper()
+                    start_time = job.get("start_time")
+                    same_run = row[1] is not None and (
+                        start_time == row[1] or
+                        (start_time is None and state in _SLURM_TERMINAL))
+                    if not job.get("allocations") and same_run and (
+                            state in _SLURM_TERMINAL or state in ("RUNNING", "COMPLETING")):
+                        allocations_json = row[2] or "[]"
+                        start_time = row[1]
                     # Update
                     conn.execute("""
                         UPDATE jobs SET
@@ -194,7 +212,7 @@ def upsert_jobs(db_path: str, jobs: list[dict[str, Any]], fetch_ts_ms: int,
                         WHERE id = ?
                     """, (
                         job.get("user"), job.get("job_name"), job.get("state"),
-                        job.get("start_time"), job.get("end_time"),
+                        start_time, job.get("end_time"),
                         job.get("req_gpus", 0), job.get("req_cpus", 0), job.get("req_mem", 0),
                         job.get("req_cpuonly", 0),
                         job.get("time_limit_ms"), job.get("priority", 0),
@@ -226,6 +244,39 @@ def upsert_jobs(db_path: str, jobs: list[dict[str, Any]], fetch_ts_ms: int,
             conn.close()
 
 
+def repair_missing_allocations(db_path: str, evidence: list[dict]) -> int:
+    """Restore only empty terminal mappings matched to exact accounting attempts.
+
+    Callers supply reviewed Slurm accounting assignments and identity/times.
+    Existing mappings, timestamps, resources and scheduler settings stay intact.
+    Conflicting evidence is rejected before writing anything.
+    """
+    prepared = {}
+    for item in evidence:
+        key = (item['job_id'], item['submit_time'], item['start_time'], item['end_time'])
+        allocations = item['allocations']
+        if not allocations or any(not a.get('node') or
+                type(a.get('gpus')) is not int or type(a.get('cpus')) is not int or
+                a['gpus'] < 0 or a['cpus'] < 0 for a in allocations):
+            raise ValueError('Invalid accounting assignments')
+        encoded = json.dumps(sorted(allocations, key=lambda a:a['node']))
+        if key in prepared and prepared[key] != encoded:
+            raise ValueError('Conflicting accounting attempts')
+        prepared[key] = encoded
+    changed = 0
+    with _db_lock, sqlite3.connect(db_path) as conn:
+        for (jid, submit, start, end), encoded in prepared.items():
+            if start is None or end is None or end <= start:
+                continue
+            row = conn.execute('SELECT id,state,allocations_json FROM jobs WHERE '
+                'job_id=? AND submit_time_ms=? AND start_time_ms=? AND end_time_ms=?',
+                (jid,submit,start,end)).fetchone()
+            if row and row[1] in _SLURM_TERMINAL and not json.loads(row[2] or '[]'):
+                conn.execute('UPDATE jobs SET allocations_json=? WHERE id=?', (encoded,row[0]))
+                changed += 1
+    return changed
+
+
 def update_meta(db_path: str, nodes: list[str], node_states: dict[str, str],
                 node_reasons: dict[str, str], gpus_per_node: int, cpus_per_node: int, ts_ms: int,
                 partitions: dict[str, dict[str, int]] | None = None,
@@ -248,9 +299,96 @@ def update_meta(db_path: str, nodes: list[str], node_states: dict[str, str],
             if nodes and node_capacities and all(n in node_capacities for n in nodes):
                 _record_capacity(conn, ts_ms, {n: node_capacities[n] for n in nodes},
                                  node_states, node_reasons, 'recorder')
+                for node in nodes:
+                    # GPU availability comes from the node sampler, including idle posts.
+                    if node_capacities[node]['gpus'] == 0 and _node_reporting(node_states.get(node, '')):
+                        _record_reporting(conn, node, ts_ms, node_capacities[node], 90_000)
             conn.commit()
         finally:
             conn.close()
+
+
+def _node_reporting(state):
+    state = state.upper()
+    return bool(state) and not ('*' in state or re.search(
+        r'DOWN|FAIL|UNKNOWN|NO_RESPOND|POWER|FUTURE', state))
+
+
+def _record_reporting(conn, node, ts, capacity, grace=45_000):
+    if not conn.execute('SELECT 1 FROM reporting_epoch').fetchone():
+        conn.execute('INSERT INTO reporting_epoch VALUES (?)', (ts,))
+    old = conn.execute('SELECT start_ms,last_ms,gpus,cpus,grace_ms FROM node_reporting '
+                       'WHERE node=? ORDER BY start_ms DESC LIMIT 1', (node,)).fetchone()
+    values = (capacity['gpus'], capacity['cpus'], grace)
+    if old and ts <= old[1]:
+        return
+    if old and ts <= old[1] + old[4] and tuple(old[2:]) == values:
+        conn.execute('UPDATE node_reporting SET last_ms=? WHERE node=? AND start_ms=?',
+                     (ts, node, old[0]))
+    else:
+        if old and ts < old[1] + old[4]:
+            conn.execute('UPDATE node_reporting SET grace_ms=? WHERE node=? AND start_ms=?',
+                         (max(0, ts-old[1]), node, old[0]))
+        conn.execute('INSERT INTO node_reporting VALUES (?,?,?,?,?,?)',
+                     (node, ts, ts, *values))
+
+
+def backfill_reporting(db_path):
+    """One-time conservative recovery from retained recorder polls and node states.
+
+    Disk polls prove the recorder was alive, not GPU activity. Down/nonresponding
+    nodes are excluded. Earlier history stays unknown rather than invented zero.
+    Persist compact intervals before disk retention removes this evidence.
+    """
+    with _db_lock, sqlite3.connect(db_path) as conn:
+        if conn.execute('SELECT 1 FROM reporting_epoch').fetchone():
+            return
+        snapshots = conn.execute('SELECT timestamp_ms,node_capacities_json,node_status_json '
+                                 'FROM capacity_history ORDER BY timestamp_ms').fetchall()
+        index = -1
+        for (ts,) in conn.execute('SELECT DISTINCT timestamp_ms FROM disk_samples ORDER BY timestamp_ms').fetchall():
+            while index + 1 < len(snapshots) and snapshots[index + 1][0] <= ts:
+                index += 1
+            if index < 0:
+                continue
+            if not conn.execute('SELECT 1 FROM reporting_epoch').fetchone():
+                conn.execute('INSERT INTO reporting_epoch VALUES (?)', (ts,))
+            capacities, statuses = map(json.loads, snapshots[index][1:])
+            for node, capacity in capacities.items():
+                status = statuses.get(node)
+                if status and not _node_reporting(status['state']):
+                    continue
+                _record_reporting(conn, node, ts, capacity, 90_000)
+
+
+def _reporting_window(conn, from_ms, to_ms, buckets, durations):
+    epoch = conn.execute('SELECT MIN(start_ms) FROM reporting_epoch').fetchone()[0]
+    if epoch is None:
+        return None
+    rows = conn.execute('SELECT node,start_ms,last_ms+grace_ms,gpus,cpus FROM node_reporting '
+                        'WHERE start_ms<? AND last_ms+grace_ms>? ORDER BY node,start_ms',
+                        (to_ms, from_ms)).fetchall()
+    by_node = {}
+    values = {k: [0.0]*len(buckets) for k in ('gpus','cpus')}
+    events = {}
+    for node, a, b, gpu, cpu in rows:
+        a,b=max(a,from_ms),min(b,to_ms)
+        by_node.setdefault(node, []).append((a,b))
+        for t, sign in ((a,1),(b,-1)):
+            v=events.setdefault(t,[0,0]); v[0]+=sign*gpu; v[1]+=sign*cpu
+        for i in range(max(0,(a-from_ms)//(buckets[1]-buckets[0] if len(buckets)>1 else durations[0])),len(buckets)):
+            if buckets[i]>=b: break
+            overlap=max(0,min(b,buckets[i]+durations[i])-max(a,buckets[i]))
+            values['gpus'][i]+=overlap*gpu/durations[i]
+            values['cpus'][i]+=overlap*cpu/durations[i]
+    current=[0,0]; points=[]
+    for t in sorted(set(events)|{from_ms,to_ms, max(from_ms,min(epoch,to_ms))}):
+        delta=events.get(t,[0,0]); current=[current[j]+delta[j] for j in (0,1)]
+        points.append(dict(timestamp_ms=t,available_gpus=current[0] if t>=epoch else None,
+                           available_cpus=current[1] if t>=epoch else None))
+    for key in values:
+        values[key]=[v if b>=epoch else None for b,v in zip(buckets,values[key])]
+    return dict(epoch=epoch, by_node=by_node, points=points, values=values)
 
 
 def _capacity_status(capacities, states, reasons):
@@ -483,6 +621,10 @@ def ingest_gpu_sample(db_path, payload, now_ms):
             conn.execute("INSERT OR REPLACE INTO gpu_summaries VALUES (?,?,?,?,?,?,?,?)",
                          (*key, previous[0] if previous else ts, ts, json.dumps(stats), json.dumps(clean)))
             inserted += 1
+        meta = conn.execute('SELECT node_capacities_json FROM meta WHERE id=1').fetchone()
+        capacity = json.loads(meta[0] or '{}').get(node) if meta else None
+        if capacity:
+            _record_reporting(conn, node, ts, capacity)
         return inserted
 
 
@@ -1244,16 +1386,19 @@ def get_usage_buckets(db_path: str, from_ms: int, to_ms: int, group_by: str = 'u
         conn.row_factory = sqlite3.Row
         try:
             cursor = conn.execute("""
-                WITH latest AS (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY submit_time_ms DESC) AS rn
-                    FROM jobs
-                    WHERE start_time_ms IS NOT NULL
-                      AND start_time_ms < ?
-                      AND (end_time_ms IS NULL OR end_time_ms > ?)
+                WITH distinct_runs AS (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY job_id,start_time_ms
+                        ORDER BY submit_time_ms DESC) AS rn
+                    FROM jobs WHERE start_time_ms IS NOT NULL
+                ), attempts AS (
+                    SELECT *, LEAD(start_time_ms) OVER (PARTITION BY job_id
+                        ORDER BY start_time_ms) AS next_start
+                    FROM distinct_runs WHERE rn=1
                 )
-                SELECT user, job_name, start_time_ms, end_time_ms, req_gpus, req_cpus
-                FROM latest WHERE rn = 1
-            """, (to_ms, from_ms))
+                SELECT *, MIN(COALESCE(end_time_ms, ?),COALESCE(next_start, ?)) AS run_end
+                FROM attempts WHERE start_time_ms < ?
+                  AND MIN(COALESCE(end_time_ms, ?),COALESCE(next_start, ?)) > ?
+            """, (now_ms,now_ms,to_ms,now_ms,now_ms,from_ms))
             rows = cursor.fetchall()
             meta_row = conn.execute(
                 "SELECT nodes_json, gpus_per_node, cpus_per_node, node_capacities_json "
@@ -1262,6 +1407,7 @@ def get_usage_buckets(db_path: str, from_ms: int, to_ms: int, group_by: str = 'u
             proj_map, unit_counts = ({}, {}) if group_by == 'user' else _fetch_proj_map(conn, from_ms, to_ms)
             rule_map = {} if group_by == 'user' else _fetch_job_rule_map(conn)
             capacity = _capacity_window(conn, from_ms, to_ms, buckets, bucket_size_ms)
+            reporting = _reporting_window(conn, from_ms, to_ms, buckets, capacity['bucket_durations_ms'])
         finally:
             conn.close()
 
@@ -1284,34 +1430,65 @@ def get_usage_buckets(db_path: str, from_ms: int, to_ms: int, group_by: str = 'u
         user = row["user"] or "unknown"
         job_name = row["job_name"] or ""
         start = row["start_time_ms"]
-        end = min(row["end_time_ms"] or now_ms, to_ms, now_ms)
+        end = min(row["run_end"], to_ms, now_ms)
         req_gpus = row["req_gpus"] or 0
         req_cpus = row["req_cpus"] or 0
 
-        first = max(0, (start - from_ms) // bucket_size_ms)
-        last = min(n - 1, (end - from_ms - 1) // bucket_size_ms)
-        for i in range(int(first), int(last) + 1):
-            b_start = from_ms + i * bucket_size_ms
-            duration = capacity['bucket_durations_ms'][i]
-            b_end = b_start + duration
-            seg_start = max(start, b_start)
-            seg_end = min(end, b_end)
-            if seg_end <= seg_start:
-                continue
-            if group_by == 'user':
-                if user not in users_gpu:
-                    users_gpu[user] = [0.0] * n
-                    users_cpu[user] = [0.0] * n
-                frac = (seg_end - seg_start) / duration
-                users_gpu[user][i] += frac * req_gpus
-                users_cpu[user][i] += frac * req_cpus
-            else:
-                _accumulate_grouped_usage(
-                    users_gpu, users_cpu, colors, n, i,
-                    seg_start, seg_end, user, req_gpus, req_cpus, duration,
-                    proj_map, group_by, unit_counts, job_name, rule_map,
-                )
-
+        segments = [(start, end, req_gpus, req_cpus)]
+        if reporting:
+            segments = []
+            # Retained history before reporting coverage keeps its old allocation semantics.
+            if start < reporting['epoch']:
+                segments.append((start,min(end,reporting['epoch']),req_gpus,req_cpus))
+            allocations = json.loads(row['allocations_json'] or '[]')
+            for allocation in allocations:
+                for a,b in reporting['by_node'].get(allocation['node'], []):
+                    a,b=max(start,a,reporting['epoch']),min(end,b)
+                    if b>a:
+                        segments.append((a,b,allocation.get('gpus',0),allocation.get('cpus',0)))
+        for start,end,req_gpus,req_cpus in segments:
+            first = max(0, (start - from_ms) // bucket_size_ms)
+            last = min(n - 1, (end - from_ms - 1) // bucket_size_ms)
+            for i in range(int(first), int(last) + 1):
+                b_start = from_ms + i * bucket_size_ms
+                duration = capacity['bucket_durations_ms'][i]
+                b_end = b_start + duration
+                seg_start = max(start, b_start)
+                seg_end = min(end, b_end)
+                if seg_end <= seg_start:
+                    continue
+                if group_by == 'user':
+                    if user not in users_gpu:
+                        users_gpu[user] = [0.0] * n
+                        users_cpu[user] = [0.0] * n
+                    frac = (seg_end - seg_start) / duration
+                    users_gpu[user][i] += frac * req_gpus
+                    users_cpu[user][i] += frac * req_cpus
+                else:
+                    _accumulate_grouped_usage(
+                        users_gpu, users_cpu, colors, n, i,
+                        seg_start, seg_end, user, req_gpus, req_cpus, duration,
+                        proj_map, group_by, unit_counts, job_name, rule_map,
+                    )
+    if reporting:
+        capacity['capacity_points'] = sorted(capacity['capacity_points'] + reporting['points'],
+                                             key=lambda p:p['timestamp_ms'])
+        # Fill each series at unioned change times for true step-line rendering.
+        keys = ('gpus','cpus','drained_gpus','drained_cpus','down_gpus','down_cpus',
+                'available_gpus','available_cpus')
+        carried = dict.fromkeys(keys)
+        merged = []
+        for point in capacity['capacity_points']:
+            carried.update({k:point[k] for k in keys if k in point})
+            if merged and merged[-1]['timestamp_ms']==point['timestamp_ms']: merged.pop()
+            merged.append(dict(timestamp_ms=point['timestamp_ms'],**carried))
+        capacity['capacity_points'] = merged
+        for resource in ('gpus','cpus'):
+            capacity['capacity_buckets']['available_'+resource]=reporting['values'][resource]
+            capacity['available_'+resource+'_hours']=sum((v or 0)*d for v,d in zip(
+                reporting['values'][resource],capacity['bucket_durations_ms']))/3_600_000
+        capacity['reporting_known_from_ms']=reporting['epoch']
+        capacity['reporting_coverage_complete']=from_ms>=reporting['epoch']
     return {
         "buckets": buckets,
         "bucket_size_ms": bucket_size_ms,

@@ -1,0 +1,160 @@
+[
+  {
+    "timestamp_ms": 1792156924527,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      }
+    },
+    "node_states": {},
+    "node_reasons": {},
+    "source": "Firebird slurmctld.log (UTC), initial cluster start; counts from original slurm.conf backup"
+  },
+  {
+    "timestamp_ms": 1792615182443,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      }
+    },
+    "node_states": {
+      "b200-4": "DRAINING",
+      "b200-8": "DRAINED"
+    },
+    "node_reasons": {
+      "b200-4": "User requested drain 2026-10-22",
+      "b200-8": "User requested drain 2026-10-22"
+    },
+    "source": "Firebird slurmctld.log (UTC), explicit update_node DRAINING/DRAINED"
+  },
+  {
+    "timestamp_ms": 1792619346110,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      }
+    },
+    "node_states": {},
+    "node_reasons": {},
+    "source": "Firebird slurmctld.log (UTC), explicit update_node IDLE for both original nodes"
+  },
+  {
+    "timestamp_ms": 1792685365462,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      },
+      "b200-4b": {
+        "gpus": 4,
+        "cpus": 64
+      }
+    },
+    "node_states": {},
+    "node_reasons": {},
+    "source": "Firebird slurmctld.log (UTC), b200-4b first registered/responding; includes validation partition"
+  },
+  {
+    "timestamp_ms": 1792753185715,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      },
+      "b200-4b": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8b": {
+        "gpus": 8,
+        "cpus": 128
+      }
+    },
+    "node_states": {},
+    "node_reasons": {},
+    "source": "Firebird slurmctld.log (UTC), b200-8b first registered/responding; includes validation partition"
+  },
+  {
+    "timestamp_ms": 1792757911050,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      },
+      "b200-4b": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8b": {
+        "gpus": 8,
+        "cpus": 128
+      }
+    },
+    "node_states": {
+      "b200-4": "DRAINING"
+    },
+    "node_reasons": {
+      "b200-4": "User requested filesystem attachment maintenance"
+    },
+    "source": "Firebird slurmctld.log (UTC), explicit maintenance DRAINING"
+  },
+  {
+    "timestamp_ms": 1792759907616,
+    "node_capacities": {
+      "b200-4": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8": {
+        "gpus": 8,
+        "cpus": 128
+      },
+      "b200-4b": {
+        "gpus": 4,
+        "cpus": 64
+      },
+      "b200-8b": {
+        "gpus": 8,
+        "cpus": 128
+      },
+      "b200-8c": {
+        "gpus": 8,
+        "cpus": 128
+      }
+    },
+    "node_states": {
+      "b200-4": "DRAINING"
+    },
+    "node_reasons": {
+      "b200-4": "User requested filesystem attachment maintenance"
+    },
+    "source": "Firebird slurmctld.log (UTC), b200-8c first registered/responding; includes validation partition"
+  }
+]

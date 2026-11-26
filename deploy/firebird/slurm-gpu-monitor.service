@@ -1,0 +1,26 @@
+[Unit]
+Description=Per-job GPU telemetry sampler
+After=network-online.target slurmd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hrant
+Group=cloud-users
+LoadCredential=gpu-token:/etc/slurm-gpu-monitor/token
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/slurm-gpu-monitor/scripts/gpu_node_sampler.py --node NODE_NAME --url http://172.16.0.7/api/gpu-samples
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+CPUQuota=50%
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
