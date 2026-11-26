@@ -172,7 +172,11 @@ QOS cap changes, add a period; `sacctmgr list transactions` gives the time. The
 page compares the newest period with `sacctmgr -nP show qos format=name,maxtrespu`
 (cached 10 minutes) and shows a warning when they differ. The JSON env var
 `SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS` replaces the whole history with one
-undated caps dict. The recorder stores each job's QOS from this version on;
+undated caps dict; its unknown-QOS cap is 35 unless
+`SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP` sets an integer or `none` (no cap). A
+site without per-user QOS caps sets, for example,
+`SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS='{"normal": null, "gpu16": null}'` and
+`SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP=none`. The recorder stores each job's QOS from this version on;
 older segments use the default cap.
 
 Read-only cross-check of one day against `sacct`, on a copy of the database:

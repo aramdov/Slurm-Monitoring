@@ -86,10 +86,20 @@ def waiting_cap_history():
     """Env SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS (one undated caps dict) overrides the dated list."""
     override = json.loads(os.environ.get("SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS", "null"))
     if override:
-        return [{"from_ms": None, "caps": override, "default_cap": WAITING_DEFAULT_GPU_CAP}]
+        return [{"from_ms": None, "caps": override, "default_cap": _env_default_cap()}]
     return parse_cap_history(WAITING_QOS_GPU_CAP_HISTORY)
 
 
 WAITING_DEFAULT_GPU_CAP = 35          # override's unknown-QOS cap
+
+
+def _env_default_cap():
+    """SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP: an integer, or "none" for no cap. Unset or empty: 35."""
+    raw = os.environ.get("SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP", "").strip()
+    if not raw:
+        return WAITING_DEFAULT_GPU_CAP
+    if raw.lower() == "none":
+        return None
+    return int(raw)
 WAITING_QOS_GPU_CAPS = parse_cap_history(WAITING_QOS_GPU_CAP_HISTORY)[-1]["caps"]  # newest, for old callers
 WAITING_EXCLUDED_PARTITIONS = ("rtx",)

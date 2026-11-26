@@ -453,5 +453,24 @@ class CapHistoryConfig(unittest.TestCase):
         self.assertEqual(live[0]['caps']['researcher'], 35)
         self.assertEqual(live[-1]['caps']['researcher'], 14)
 
+    def test_env_override_default_cap(self):
+        # A site with no per-user caps (Firebird) must be able to say "unknown QOS is uncapped" by env alone.
+        import config
+        from unittest import mock
+        caps = '{"normal": null, "gpu16": null}'
+        cases = [({}, 35), ({'SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP': 'none'}, None),
+                 ({'SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP': '8'}, 8),
+                 ({'SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP': ''}, 35)]
+        for extra, expected in cases:
+            env = {'SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS': caps, **extra}
+            with mock.patch.dict(os.environ, env):
+                live = config.waiting_cap_history()
+            self.assertEqual(live, [{'from_ms': None, 'caps': {'normal': None, 'gpu16': None},
+                                     'default_cap': expected}], extra)
+        with mock.patch.dict(os.environ, {'SLURM_DASHBOARD_WAITING_QOS_GPU_CAPS': caps,
+                                          'SLURM_DASHBOARD_WAITING_DEFAULT_GPU_CAP': 'lots'}):
+            with self.assertRaises(ValueError):
+                config.waiting_cap_history()
+
 if __name__ == '__main__':
     unittest.main()
