@@ -28,6 +28,11 @@ export SLURM_DASHBOARD_DB="$PWD/data/slurm_history.db"
 # Set SLURM_DASHBOARD_DISABLE_RECORDER=1 in the unit to serve a frozen DB copy.
 # No admin token and no SLURM_GPU_INGEST_TOKEN_FILE: admin edits and /api/gpu-samples answer 403/503.
 export TZ=UTC PYTHONUNBUFFERED=1
+# Page footer: which branch and commit this process serves ("-dirty" if tracked files differ).
+if build=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" @ "$(git rev-parse --short HEAD 2>/dev/null); then
+  git diff --quiet HEAD -- 2>/dev/null || build+="-dirty"
+  export SLURM_DASHBOARD_BUILD="$build"
+fi
 
 # 19526 and :80 are the production dashboard.
 exec /srv/slurm-monitoring/.venv/bin/gunicorn --no-control-socket --workers 1 --threads 4 \

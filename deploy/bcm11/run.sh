@@ -26,6 +26,11 @@ export SLURM_DASHBOARD_DB="$PWD/data/slurm_history.db"
 if [[ -r data/admin-token ]]; then
   SLURM_DASHBOARD_ADMIN_TOKEN=$(<data/admin-token); export SLURM_DASHBOARD_ADMIN_TOKEN
 fi
+# Page footer: which branch and commit this process serves ("-dirty" if tracked files differ).
+if build=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" @ "$(git rev-parse --short HEAD 2>/dev/null); then
+  git diff --quiet HEAD -- 2>/dev/null || build+="-dirty"
+  export SLURM_DASHBOARD_BUILD="$build"
+fi
 # No SLURM_GPU_INGEST_TOKEN_FILE: /api/gpu-samples and /api/gpu-allocations answer 503.
 
 # Ports 9100-9999 on this host belong to cmsh-agent; 19526 is Hrant's dashboard.

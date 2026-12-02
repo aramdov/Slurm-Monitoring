@@ -174,6 +174,12 @@ def usage_page():
     return send_from_directory(app.static_folder, "usage.html")
 
 
+@app.route("/api/build")
+def api_build():
+    """Which build this server runs, for the page footer. null when the launcher did not say."""
+    return jsonify({"build": config.BUILD or None})
+
+
 @app.route("/api/jobs")
 def api_jobs():
     """
