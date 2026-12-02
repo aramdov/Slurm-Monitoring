@@ -1032,6 +1032,7 @@ def get_waiting_people(db_path: str, from_ms: int, to_ms: int, tz_offset_min: in
 def get_waiting_explain(db_path: str, user: str, t_ms: int | None = None) -> dict:
     """One person's pending GPU jobs at t_ms (default: latest recorder sample) and why each counts or not."""
     import config
+    import time
     import waiting
     with _db_lock:
         conn = sqlite3.connect(db_path)
