@@ -6,6 +6,8 @@ import os
 PORT = int(os.environ.get("SLURM_DASHBOARD_PORT", "19526"))
 HOST = os.environ.get("SLURM_DASHBOARD_HOST", "0.0.0.0")
 ADMIN_TOKEN = os.environ.get("SLURM_DASHBOARD_ADMIN_TOKEN", "")
+# Shown in a small page footer when set, e.g. "bcm11-jobstats @ 188d48e" (deploy/bcm11/run.sh sets it).
+BUILD = os.environ.get("SLURM_DASHBOARD_BUILD", "").strip()
 
 
 def recorder_disabled() -> bool:
