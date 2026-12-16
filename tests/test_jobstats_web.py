@@ -510,6 +510,94 @@ class LimitTests(RouteTestBase):
         jw._sacct_slot.release()
 
 
+CPU_TRES = "billing=4,cpu=4,mem=16G,node=1"
+
+
+def gpu_cpu_text(gpu_ids, cpu_ids, extra=(), gpu_kw=None, cpu_kw=None):
+    """sacct text with GPU rows (default TRES has gres/gpu=1) and CPU rows; ids set start and end order."""
+    gpu_kw, cpu_kw = gpu_kw or {}, cpu_kw or {}
+    lines = [sacct_line(jobid=str(i), start=str(1793000000 + i), end=str(1793001000 + i), **gpu_kw.get(i, {}))
+             for i in gpu_ids]
+    lines += [sacct_line(jobid=str(i), tres=CPU_TRES, start=str(1793000000 + i), end=str(1793001000 + i),
+                         **cpu_kw.get(i, {})) for i in cpu_ids]
+    return "\n".join(lines + list(extra)) + "\n"
+
+
+class GpuOnlyTests(RouteTestBase):
+    URL = LimitTests.URL
+    KEYS = {"jobs", "counts", "window", "truncated", "total", "generated_at", "source"}
+
+    def get(self, text, url, max_rows=None):
+        with patch.object(jw, "run_capped", FakeSacct(text)), patch.object(jw, "MAX_ROWS", max_rows or jw.MAX_ROWS):
+            r = self.client.get(url)
+        self.assertEqual(r.status_code, 200)
+        return r.get_json()
+
+    def test_gpu_only_keeps_gpu_rows(self):
+        body = self.get(gpu_cpu_text([1, 2, 3], [4, 5, 6, 7]), self.URL + "&gpus=1")
+        self.assertEqual(sorted(j["jobid"] for j in body["jobs"]), ["1", "2", "3"])
+        self.assertTrue(all(j["alloc_gpus"] > 0 for j in body["jobs"]))
+        self.assertEqual(body["total"], 3)
+        self.assertFalse(body["truncated"])
+        self.assertIs(body["gpu_only"], True)
+
+    def test_counts_after_filter(self):
+        never = sacct_line(jobid="20", tres=CPU_TRES, start="None", end="1793050000", elapsed="0",
+                           state="CANCELLED by 1001")
+        text = gpu_cpu_text([1, 2, 3], [4, 5, 6, 7], extra=[never],
+                            gpu_kw={1: {"comment": "JS1:Short"}}, cpu_kw={4: {"comment": "JS1:Short"}})
+        gpu = self.get(text, self.URL + "&gpus=1")["counts"]
+        self.assertEqual((gpu["short"], gpu["missing"], gpu["not_started"]), (1, 2, 0))
+        jw.clear_caches()
+        everything = self.get(text, self.URL)["counts"]
+        self.assertEqual((everything["short"], everything["not_started"]), (2, 1))
+
+    def test_cap_applies_after_filter(self):
+        text = gpu_cpu_text(range(1, 9), range(9, 17))      # CPU rows end last, so they sort first
+        body = self.get(text, self.URL, max_rows=10)
+        self.assertTrue(body["truncated"])
+        self.assertEqual(body["total"], 16)
+        self.assertEqual(len(body["jobs"]), 10)
+        self.assertLess(sum(1 for j in body["jobs"] if j["alloc_gpus"] > 0), 8)
+        body = self.get(text, self.URL + "&gpus=1", max_rows=10)
+        self.assertFalse(body["truncated"])
+        self.assertEqual(body["total"], 8)
+        self.assertEqual(len(body["jobs"]), 8)
+        self.assertTrue(all(j["alloc_gpus"] > 0 for j in body["jobs"]))
+
+    def test_cap_truncates_filtered_set(self):
+        body = self.get(gpu_cpu_text(range(1, 13), range(13, 16)), self.URL + "&gpus=1", max_rows=10)
+        self.assertTrue(body["truncated"])
+        self.assertEqual(body["total"], 12)
+        self.assertEqual([j["jobid"] for j in body["jobs"]], [str(i) for i in range(12, 2, -1)])
+
+    def test_default_unchanged(self):
+        text = gpu_cpu_text([1, 2], [3, 4], extra=["garbage line"])
+        fake = FakeSacct(text)
+        with patch.object(jw, "run_capped", fake):
+            bodies = [self.client.get(self.URL + q).get_json() for q in ("", "&gpus=0", "&gpus=yes", "&gpus=", "&gpus=10")]
+        base = dict(bodies[0])
+        base.pop("generated_at")
+        self.assertEqual(set(bodies[0]), self.KEYS | {"gpu_only"})
+        for b in bodies:
+            b = dict(b)
+            b.pop("generated_at")
+            self.assertEqual(b, base)
+            self.assertIs(b["gpu_only"], False)
+            self.assertIn("3", [j["jobid"] for j in b["jobs"]])
+
+    def test_gpu_only_shares_cache(self):
+        fake = FakeSacct(gpu_cpu_text([1, 2], [3, 4]))
+        with patch.object(jw, "run_capped", fake):
+            first = self.client.get(self.URL).get_json()
+            gpu = self.client.get(self.URL + "&gpus=1").get_json()
+            again = self.client.get(self.URL).get_json()
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(gpu["total"], 2)
+        self.assertEqual(first["total"], 4)
+        self.assertEqual(sorted(j["jobid"] for j in again["jobs"]), ["1", "2", "3", "4"])
+
+
 class IdentityTests(RouteTestBase):
     def test_detail_exact_match_among_siblings(self):
         text = "".join(sacct_line(jobid=f"2921_{i}", jobid_raw=str(2922 + i), submit="1793273132") + "\n"
@@ -590,6 +678,7 @@ class RouteTests(RouteTestBase):
         self.assertEqual(body["source"], "sacct")
         self.assertEqual(body["window"], {"from": 1793250000000, "to": 1793400000000})
         self.assertFalse(body["truncated"])
+        self.assertFalse(body["gpu_only"])
         self.assertEqual(body["counts"], {"ok": 1, "short": 1, "none": 0, "invalid": 0, "other": 0,
                                           "missing": 0, "unparsed": 1, "not_started": 1})
         # cpuonly ended at 1793238725, before the window: filtered out.

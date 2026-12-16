@@ -569,7 +569,10 @@ def api_jobstats_jobs():
         return _error("window must be 0 < to - from <= 90 days", 400)
     if to_ms > (time.time() + 86400) * 1000:
         return _error("to is more than a day in the future", 400)
+    gpu_only = request.args.get("gpus") == "1"     # any other value is the default
     rows, unparsed = explorer_rows(from_ms, to_ms)
+    if gpu_only:
+        rows = [r for r in rows if r["alloc_gpus"] > 0]     # a new list: the cached one is shared
     selected = filter_window(rows, from_ms / 1000, to_ms / 1000, time.time())
     counts = dict.fromkeys(SUMMARY_STATES, 0)
     for r in selected:
@@ -584,6 +587,7 @@ def api_jobstats_jobs():
         "window": {"from": from_ms, "to": to_ms},
         "truncated": len(selected) > MAX_ROWS,
         "total": len(selected),
+        "gpu_only": gpu_only,
     }))
 
 

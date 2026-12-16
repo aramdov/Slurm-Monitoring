@@ -178,6 +178,14 @@ class JsExplorerTests(unittest.TestCase):
             json.dumps(query), json.dumps(filters or {}), now)
         return run_js(body, explorer_rows())
 
+    def test_jobs_query(self):
+        body = ("return [core.GPU_ONLY_FILTERS, ['all', '0', '1', '2-7', '8+', 'bogus', undefined]"
+                ".map(s => core.jobsQuery(1000.7, 2000.2, s))];")
+        filters, urls = run_js(body, None)
+        self.assertEqual(filters, ["1", "2-7", "8+"])
+        base = "api/jobstats/jobs?from=1000&to=2000"
+        self.assertEqual(urls, [base, base, base + "&gpus=1", base + "&gpus=1", base + "&gpus=1", base, base])
+
     def test_free_text_and_tokens(self):
         started = ["3337", "2645_0", "2645_1", "26450", "4002", "4003", "4004"]
         cases = {
@@ -526,7 +534,7 @@ class JsTimeseriesTests(unittest.TestCase):
 
     def test_page_loads_charts_script_with_new_version(self):
         html = (STATIC / "jobstats.html").read_text()
-        self.assertIn('src="jobstats-charts.js?v=m7-ax"', html)
+        self.assertIn('src="jobstats-charts.js?v=m8-gpu"', html)
         self.assertNotIn("m4-3-user", html)
         self.assertLess(html.index("jobstats-core.js"), html.index("jobstats-charts.js"))
         self.assertLess(html.index("jobstats-charts.js"), html.index('src="jobstats.js'))
@@ -1020,12 +1028,16 @@ class JsPageWiringTests(unittest.TestCase):
         self.assertIn("one dot per job with a summary", note)
         self.assertIn("even the part outside it", note)
 
+    def test_jobs_fetch_uses_query_helper(self):
+        self.assertIn("fetch(C.jobsQuery(", self.js)
+        self.assertNotIn('"api/jobstats/jobs?from="', self.js)
+
     def test_asset_versions_bumped(self):
         import re
         refs = re.findall(r'(?:src|href)="(jobstats[\w-]*\.(?:js|css)[^"]*)"', self.html)
         self.assertEqual(len(refs), 5, refs)
         for ref in refs:
-            self.assertTrue(ref.endswith("?v=m7-ax"), ref)
+            self.assertTrue(ref.endswith("?v=m8-gpu"), ref)
 
     def test_url_keys(self):
         self.assertIn('["jobs", "groups", "scatter"]', self.js)
@@ -1060,6 +1072,149 @@ class JsPageWiringTests(unittest.TestCase):
         self.assertIn("Scatter: one dot per job with a summary; position is the job's mean of the two chosen metrics "
                       "over its GPUs. OCC/SM is occupancy divided by SM activity and is left out when SM is under 5 %. "
                       "Ring and hollow mark uneven or incomplete GPUs.", " ".join(note.split()))
+
+
+# Enough DOM, fetch, location and history to run all of jobstats.js under Node. querySelector hands out one
+# element per selector; querySelectorAll finds nothing. fetch calls wait in `fetches` until respond().
+PAGE_STUB = r"""
+class Node {}
+function mk(tag) {
+  const e = Object.create(Node.prototype);
+  Object.assign(e, { tag, attrs: {}, children: [], style: { setProperty() {} }, listeners: {}, dataset: {},
+    textContent: '', value: '', hidden: false, className: '',
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    append(...k) { this.children.push(...k); }, replaceChildren(...k) { this.children = k; },
+    addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
+    getBoundingClientRect() { return { width: 600, height: 20 }; }, focus() {}, select() {} });
+  Object.defineProperty(e, 'rows', { get() { return this.children; } });
+  let head = null, bodies = null;
+  Object.defineProperty(e, 'tHead', { get() { return head || (head = mk('thead')); } });
+  Object.defineProperty(e, 'tBodies', { get() { return bodies || (bodies = [mk('tbody')]); } });
+  return e;
+}
+const els = {};
+const docListeners = {};
+global.Node = Node;
+global.document = {
+  querySelector: (s) => els[s] || (els[s] = mk(s)), querySelectorAll: () => [],
+  createElement: mk, createElementNS: (ns, t) => mk(t), createDocumentFragment: () => mk('#frag'),
+  addEventListener(t, f) { (docListeners[t] = docListeners[t] || []).push(f); },
+};
+const winListeners = {};
+global.window = global;
+global.self = global;
+global.addEventListener = (t, f) => { (winListeners[t] = winListeners[t] || []).push(f); };
+global.scrollTo = () => {};
+global.location = { search: START_SEARCH, pathname: '/jobstats' };
+const setUrl = (u) => { const i = u.indexOf('?'); location.search = i < 0 ? '' : u.slice(i); };
+global.history = { replaceState: (a, b, u) => setUrl(u), pushState: (a, b, u) => setUrl(u), back() {} };
+const fetches = [];
+global.fetch = (url) => new Promise((resolve) => fetches.push({ url, resolve }));
+const scatterCalls = [];
+global.JobstatsCore = require(CORE);
+global.JobstatsScatter = { render(c, rows) { scatterCalls.push(rows.length); c.replaceChildren(mk('svg')); return { redraw() {} }; } };
+const flush = () => new Promise((r) => setImmediate(r));
+async function respond(body, status) {
+  status = status || 200;
+  fetches[fetches.length - 1].resolve({ status, ok: status < 400, statusText: 'x', headers: { get: () => null },
+                                        json: async () => body });
+  await flush(); await flush();
+}
+const $ = (s) => document.querySelector(s);
+const text = (e) => (typeof e === 'string' ? e : (e.textContent || '') + e.children.map(text).join(''));
+const bodyRows = () => $('#js-jobs').tBodies[0].children.flatMap((c) => (c.tag === '#frag' ? c.children : [c])).length;
+const click = (sel, v) => $(sel).listeners.click.forEach((f) => f({ target: { closest: () => ({ dataset: { v } }) } }));
+const reset = () => $('#js-reset').listeners.click.forEach((f) => f({}));
+const popstate = () => winListeners.popstate.forEach((f) => f({}));
+const payload = (gpuOnly, extra) => Object.assign({ jobs: gpuOnly ? data.gpu : data.all,
+  counts: { ok: 1, short: 0, none: 0, missing: 2, invalid: 0, other: 0, not_started: gpuOnly ? 0 : 1 },
+  generated_at: NOW_MS, truncated: false, total: (gpuOnly ? data.gpu : data.all).length, gpu_only: gpuOnly }, extra || {});
+"""
+
+
+def run_page(body, search=""):
+    """Load jobstats.js on the stub page at `?search`, then run async `body`; it returns the result."""
+    rows = explorer_rows()
+    data = {"all": rows, "gpu": [r for r in rows if r["alloc_gpus"] > 0]}
+    script = (PAGE_STUB.replace("START_SEARCH", json.dumps(search))
+              .replace("CORE", json.dumps(str(STATIC / "jobstats-core.js")))
+              .replace("NOW_MS", str(NOW_S * 1000)) +
+              "const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+              "require(%s);"
+              "(async function () { %s })().then((out) => process.stdout.write(JSON.stringify(out)),"
+              " (e) => { console.error(e); process.exit(1); });") % (json.dumps(str(STATIC / "jobstats.js")), body)
+    proc = subprocess.run([NODE, "-e", script], input=json.dumps(data), capture_output=True, text=True, timeout=30)
+    if proc.returncode:
+        raise AssertionError(proc.stderr)
+    return json.loads(proc.stdout), data
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class JsPageGpuOnlyFetchTests(unittest.TestCase):
+    """The whole page under Node: which fetch each GPU filter change makes and what is shown meanwhile."""
+
+    def test_switch_to_gpu_only_refetches_and_renders(self):
+        out, data = run_page(
+            "const r = {}; r.urls = () => fetches.map((f) => f.url);"
+            "r.first = fetches.map((f) => f.url); await respond(payload(false)); r.allRows = bodyRows();"
+            "click('#js-gpus', '1'); r.afterClick = fetches.map((f) => f.url); r.pending = bodyRows();"
+            "await respond(payload(true)); r.gpuRows = bodyRows(); r.stats = text($('#js-stats'));"
+            "click('#js-gpus', '2-7'); r.afterNarrow = fetches.length;"
+            "click('#js-gpus', '1'); popstate(); r.afterPop = fetches.length; r.popRows = bodyRows();"
+            "reset(); r.afterReset = fetches.map((f) => f.url); r.resetRows = bodyRows();"
+            "await respond(payload(false)); r.allStats = text($('#js-stats'));"
+            "return [r.first, r.allRows, r.afterClick, r.pending, r.gpuRows, r.stats, r.afterNarrow, r.afterPop,"
+            " r.popRows, r.afterReset, r.resetRows, r.allStats];")
+        first, all_rows, after_click, pending, gpu_rows, stats, narrow, pop, pop_rows, after_reset, reset_rows, \
+            all_stats = out
+        self.assertEqual(len(first), 1)
+        self.assertNotIn("gpus=", first[0])
+        started_gpu = [r for r in data["gpu"] if not r["not_started"]]
+        self.assertGreater(all_rows, len(started_gpu))
+        self.assertEqual(len(after_click), 2, "all -> 1 must fetch GPU rows")
+        self.assertTrue(after_click[1].endswith("&gpus=1"), after_click[1])
+        self.assertEqual(pending, 0, "rows from 'all' stay on screen while the GPU fetch runs")
+        one_gpu = [r for r in started_gpu if r["alloc_gpus"] == 1]
+        self.assertGreater(len(one_gpu), 0)
+        self.assertEqual(gpu_rows, len(one_gpu), "GPU-only response is not rendered")
+        self.assertIn(" GPU jobs", stats)
+        self.assertNotIn("never started", stats)
+        self.assertEqual(narrow, 2, "1 -> 2-7 must reuse the GPU rows")
+        self.assertEqual(pop, 2, "back/forward with matching data must not refetch")
+        self.assertGreater(pop_rows, 0)
+        self.assertEqual(len(after_reset), 3, "Reset from a GPU-only filter must fetch all rows")
+        self.assertNotIn("gpus=", after_reset[2])
+        self.assertEqual(reset_rows, 0)
+        self.assertIn("never started 1", all_stats)
+        self.assertNotIn(" GPU jobs", all_stats)
+
+    def test_truncation_text_follows_response(self):
+        out, _ = run_page(
+            "await respond(payload(true, { truncated: true, total: 9999, gpu_only: false }));"
+            "const a = text($('#js-msg'));"
+            "$('#js-reload').listeners.click.forEach((f) => f({}));"
+            "await respond(payload(true, { truncated: true, total: 9999 }));"
+            "return [fetches[0].url, a, text($('#js-msg'))];", search="?gpus=1")
+        url, older_server, gpu_server = out
+        self.assertTrue(url.endswith("&gpus=1"), url)
+        self.assertIn(" jobs in this range", older_server)
+        self.assertNotIn("GPU jobs", older_server)
+        self.assertIn(" GPU jobs in this range", gpu_server)
+
+    def test_scatter_cleared_when_data_changes(self):
+        out, _ = run_page(
+            "await respond(payload(false)); const drawn = $('#js-scatter-wrap').children.length;"
+            "click('#js-gpus', '1'); const pending = $('#js-scatter-wrap').children.length;"
+            "await respond({ error: 'boom' }, 500); const failed = $('#js-scatter-wrap').children.length;"
+            "return [scatterCalls.length, drawn, pending, failed, text($('#js-msg'))];", search="?view=scatter")
+        calls, drawn, pending, failed, msg = out
+        self.assertEqual(calls, 1)
+        self.assertEqual(drawn, 1)
+        self.assertEqual(pending, 0, "scatter from 'all' stays on screen while the GPU fetch runs")
+        self.assertEqual(failed, 0)
+        self.assertIn("Request failed (500)", msg)
 
 
 @unittest.skipUnless(NODE, "node not installed")

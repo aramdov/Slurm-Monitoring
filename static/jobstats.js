@@ -209,6 +209,8 @@
   function clearTables() {
     for (const id of ["#js-jobs", "#js-groups"]) { $(id).tHead.replaceChildren(); $(id).tBodies[0].replaceChildren(); }
     $("#js-stats").replaceChildren();
+    $("#js-scatter-wrap").replaceChildren();   // dots from the old data must not stay up, even if the fetch fails
+    scatter = null;
     $("#js-more").hidden = true;
   }
 
@@ -216,7 +218,7 @@
   async function load(attempt) {
     attempt = attempt || 0;
     const seq = ++loadSeq;
-    const sig = rangeSig();
+    const sig = dataSig();
     if (st.dataFor !== sig) clearTables();
     const [from, to] = bounds();
     if (!(from < to) || to - from > 90 * DAY_MS) {
@@ -226,7 +228,7 @@
     setMsg("Loading jobs from sacct…");
     let res, body = null;
     try {
-      res = await fetch("api/jobstats/jobs?from=" + Math.floor(from) + "&to=" + Math.floor(to), { cache: "no-store" });
+      res = await fetch(C.jobsQuery(from, to, st.gpus), { cache: "no-store" });
       body = await res.json().catch(() => null);
     } catch (e) {
       if (seq === loadSeq) setMsg("Could not reach the server: " + e.message, true);
@@ -247,7 +249,8 @@
     st.dataFor = sig;
     st.nowS = body.generated_at / 1000;
     st.cache = null;
-    setMsg(body.truncated ? "Showing the newest " + C.fmtNum(body.jobs.length) + " of " + C.fmtNum(body.total) + " jobs in this range. Narrow the range to see the rest." : null, body.truncated);
+    setMsg(body.truncated ? "Showing the newest " + C.fmtNum(body.jobs.length) + " of " + C.fmtNum(body.total) +
+      (body.gpu_only ? " GPU jobs in this range" : " jobs in this range") + ". Narrow the range to see the rest." : null, body.truncated);
     $("#js-updated").textContent = "sacct at " + new Date(body.generated_at).toLocaleTimeString("en-GB", { hour12: false });
     if (!$("#js-main").hidden) render();
   }
@@ -309,7 +312,7 @@
     if ($("#js-main").hidden) return;       // the job view owns the URL while it is shown
     writeUrl();
     syncControls();
-    if (!st.data || st.dataFor !== rangeSig()) return;
+    if (!st.data || st.dataFor !== dataSig()) return;
     const rows = filtered();
     if (st.view === "groups") renderGroups(rows);
     else if (st.view === "scatter") renderScatter(rows);
@@ -372,14 +375,16 @@
     const c = st.data.counts;
     const hidden = st.data.jobs.length - rows.length;
     const s = $("#js-stats");
+    const gpu = !!st.data.gpu_only;         // what the server sent, not what the filter asks for
     s.replaceChildren(
       stat("jobs shown", C.fmtNum(rows.length)),
       stat("GPU-h", C.fmtGpuHours(agg.gpu_hours)),
       stat("of GPU-h has a summary", share(agg.summarized_share)),
-      el("span", { title: "Every job sacct returned for the range, before search and filters" },
-        "range: " + C.fmtNum(st.data.jobs.length) + " jobs · ok " + c.ok + " · under 60 s " + c.short +
+      el("span", { title: gpu ? "Every GPU job sacct returned for the range, before search and filters"
+                              : "Every job sacct returned for the range, before search and filters" },
+        "range: " + C.fmtNum(st.data.jobs.length) + (gpu ? " GPU jobs" : " jobs") + " · ok " + c.ok + " · under 60 s " + c.short +
         " · no data " + c.none + " · missing " + c.missing + (c.invalid ? " · invalid " + c.invalid : "") +
-        (c.other ? " · other " + c.other : "") + " · never started " + c.not_started +
+        (c.other ? " · other " + c.other : "") + (gpu ? "" : " · never started " + c.not_started) +
         (hidden ? " (" + C.fmtNum(hidden) + " filtered out)" : "")));
   }
 
@@ -839,10 +844,13 @@
     $("#js-main").hidden = false;
     readUrl();
     syncControls();
-    if (st.data && st.dataFor === rangeSig()) render(); else load();
+    if (st.data && st.dataFor === dataSig()) render(); else load();
   }
 
   function rangeSig() { return st.range === "custom" ? st.from + "-" + st.to : st.range; }
+
+  /* Identity of the data in hand: the range, and whether the server sent GPU rows only. */
+  function dataSig() { return rangeSig() + (C.GPU_ONLY_FILTERS.includes(st.gpus) ? "|gpu" : ""); }
 
   function reload() { st.limit = PAGE; st.glimit = GPAGE; writeUrl(); syncControls(); load(); }
 
@@ -854,8 +862,10 @@
   }
 
   function update(changes) {
+    const before = dataSig();
     Object.assign(st, changes, { limit: PAGE, glimit: GPAGE });
     render();
+    if (dataSig() !== before) load();        // GPU-only and all-rows data are fetched separately
   }
 
   bindSeg("#js-range", (v) => {
@@ -880,9 +890,9 @@
   });
   $("#js-reload").addEventListener("click", reload);
   $("#js-reset").addEventListener("click", () => {
-    const reRange = st.range !== DEF.range;
+    const reRange = st.range !== DEF.range, before = dataSig();
     Object.assign(st, DEF, { open: new Set(), showCustom: false });
-    if (reRange) reload(); else update({});
+    if (reRange || dataSig() !== before) reload(); else update({});
   });
   bindSeg("#js-gpus", (v) => update({ gpus: v }));
   bindSeg("#js-mingh", (v) => update({ mingh: Number(v) }));

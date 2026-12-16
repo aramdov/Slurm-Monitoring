@@ -87,6 +87,15 @@
     }
   }
 
+  /* GPU filter values that exclude zero-GPU rows. For these the page asks the server for GPU rows
+     only (gpus=1), so the row cap is spent on rows the filter keeps. */
+  const GPU_ONLY_FILTERS = ["1", "2-7", "8+"];
+
+  function jobsQuery(fromMs, toMs, gpuSel) {
+    return "api/jobstats/jobs?from=" + Math.floor(fromMs) + "&to=" + Math.floor(toMs) +
+      (GPU_ONLY_FILTERS.includes(gpuSel) ? "&gpus=1" : "");
+  }
+
   /* Tokens of one kind are OR'd, different kinds and free-text terms are AND'd.
      Never-started rows are hidden unless the query has a state: or summary: token. */
   function filterRows(rows, query, filters, nowS) {
@@ -651,7 +660,7 @@
 
   return {
     MEAN_KEYS, SEEN_KEYS, FILTER_METRICS, HOOK_LIVE_S, UNWRITTEN_GRACE_S, DASH,
-    parseQuery, filterRows, isUnwritten, sortRows, sortValue,
+    parseQuery, filterRows, isUnwritten, sortRows, sortValue, GPU_ONLY_FILTERS, jobsQuery,
     percentile, spread, aggregate, groupKey, groupRows,
     gpuTable, nodeRows, lifecycle, NOTE_LIMITS, jobNotes, gpuColor, summaryLabel, fmtPct, fmtNum, fmtGB, fmtElapsed, fmtGpuHours,
     TS_STEPS, TS_ORDER, tsTicks, tsTimeAxis, tsNearest, tsGpuLabels, tsStepText,
