@@ -42,5 +42,5 @@ environment as `scripts/verify.sh`, then use `~/scripts/webshot URL --click SELE
 
 ## Known
 
-- At 600 px and narrower the Usage page is 620 px wide. Seen 2026-12-24, not fixed.
+- `webshot` cannot see content cropped by `overflow: hidden` (`.usage-layout`). After a layout change, Read a 768 and a 390 px PNG too.
 - `npm test` by itself fails here: it needs `NODE_PATH=/mnt/weka/adovlatyan/tools/node/node_modules` and `TZ=UTC`.

@@ -88,7 +88,9 @@ if ! kill -0 "$server" 2>/dev/null; then echo "FAIL server did not start"; tail 
 echo "== pages"
 shots=()
 for i in "${!pages[@]}"; do   # one browser per page, at the same time
-  "$WEBSHOT" "http://127.0.0.1:$port${pages[i]}" --out "$run/shots" --settle 6 \
+  ready=()   # /usage can take over 6 s to load while the tests run; never screenshot its spinner
+  [[ ${pages[i]} == /usage* ]] && ready=(--wait-for 'body:has(.sidebar-table):not(:has(.loading-overlay.visible))')
+  "$WEBSHOT" "http://127.0.0.1:$port${pages[i]}" --out "$run/shots" --settle 6 "${ready[@]}" \
     --size 1440x900 --size 1024x768 >"$run/logs/page$i.log" 2>&1 &
   shots+=($!)
 done
