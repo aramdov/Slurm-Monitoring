@@ -30,7 +30,8 @@ environment as `scripts/verify.sh`, then use `~/scripts/webshot URL --click SELE
 - Never point a test run at ports 19526 (Hrant's production dashboard) or 19527 (`slurm-dashboard-aram`), and
   never at the live `data/slurm_history.db`. The app starts a recorder on import that writes to its database.
 - `config.py` defaults to `0.0.0.0:19526`, so do not run `python app.py` bare.
-- Restarting `slurm-dashboard-aram` to deploy needs Aram's yes. Verifying does not deploy.
+- Restarting `slurm-dashboard-aram` to deploy Python changes needs Aram's yes. It serves `static/` from this
+  checkout, so a saved change there is live on 19527 at the next page load. Try risky ones in an export first.
 - Report failures that were there before your change separately. To check, export the previous commit and run the
   script there. Do not stash.
 
@@ -41,5 +42,5 @@ environment as `scripts/verify.sh`, then use `~/scripts/webshot URL --click SELE
 
 ## Known
 
-- At 1024 px the Dashboard header overflows (page about 1113 px wide). Seen 2026-12-24, before any fix.
+- At 600 px and narrower the Usage page is 620 px wide. Seen 2026-12-24, not fixed.
 - `npm test` by itself fails here: it needs `NODE_PATH=/mnt/weka/adovlatyan/tools/node/node_modules` and `TZ=UTC`.

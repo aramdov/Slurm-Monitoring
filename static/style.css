@@ -44,11 +44,6 @@
 .timeline-bar.job-bar.main { cursor: pointer; }
 .timeline-bar.job-bar.main:focus { outline: none; stroke: #fff; stroke-width: 2px; }
 @media (max-width: 650px) { .gpu-detail-metrics { grid-template-columns: 1fr; } }
-@media (max-width: 850px) {
-  .header { flex-wrap: wrap; gap: 8px; padding: 10px; }
-  .header h1 { flex: 1 1 100%; }
-  .header .controls { flex-wrap: wrap; gap: 6px; }
-}
 * { box-sizing: border-box; }
 
 body {
@@ -67,12 +62,18 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 0.75rem 1.25rem;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
 
+/* The dashboard title is a long live summary. The controls move to their own row once it would
+   get less than 380px; max-content keeps the short titles on the other pages from stretching. */
 .header h1 {
+  flex: 1 1 380px;
+  max-width: max-content;
   margin: 0;
   font-size: 1.1rem;
   font-weight: 600;
@@ -87,6 +88,8 @@ body {
   align-items: center;
   gap: 0.75rem;
 }
+
+.header .controls { flex-wrap: wrap; }
 
 .controls label { color: var(--text-muted); }
 
