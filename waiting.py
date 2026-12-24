@@ -3,7 +3,7 @@
 Definition and rules: docs/superpowers/specs/2026-11-24-per-person-waiting-view.md.
 A person is waiting at threshold T when one of their pending GPU jobs has been
 eligible for at least T, shows a cluster-side reason, and would fit under the
-per-user GPU cap of its QOS. Counted on a fixed time grid; each person once.
+per-user GPU cap of its partition's QOS, else of its own QOS. Counted on a fixed time grid; each person once.
 """
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
@@ -57,20 +57,34 @@ def _used(qos, running_by_qos):
     return running_by_qos.get(qos, 0) + running_by_qos.get(None, 0)
 
 
-def _fits(job, running_by_qos, caps, default_cap):
+def _fits(job, running_by_qos, caps, default_cap, partition_qos=None, running_by_partition=None):
     if job['cap_reason']:
         return False
-    cap = _cap(job['qos'], caps, default_cap)
     gpus_per_task = -(-job['gpus_total'] // max(1, job['tasks'] or 1))
-    return cap is None or _used(job['qos'], running_by_qos) + gpus_per_task <= cap
+    partition_qos = partition_qos or {}
+    # Slurm starts a job that lists several partitions in the first one that takes it.
+    for name in (job.get('partition') or '').split(','):
+        limiting = partition_qos.get(name)
+        cap = caps.get(limiting) if limiting else None
+        if cap is not None:  # a partition QOS cap replaces the job's own and counts that QOS's partitions
+            used = sum(gpus for other, gpus in (running_by_partition or {}).items()
+                       if partition_qos.get(other) == limiting)
+        else:
+            cap = _cap(job['qos'], caps, default_cap)
+            used = _used(job['qos'], running_by_qos)
+        if cap is None or used + gpus_per_task <= cap:
+            return True
+    return False
 
 
-def classify_person(pending, running_by_qos, t_ms, caps, default_cap, thresholds_ms):
+def classify_person(pending, running_by_qos, t_ms, caps, default_cap, thresholds_ms,
+                    partition_qos=None, running_by_partition=None):
     """Pure. One person at one instant.
 
-    pending items: {eligible_ms, gpus_total, tasks, qos, cap_reason}, already past J1-J5,
+    pending items: {eligible_ms, gpus_total, tasks, qos, cap_reason, partition}, already past J1-J5,
     with a cluster-side reason or (cap_reason=True) QOSMaxGRESPerUser.
-    running_by_qos: {qos_or_None: gpus}.
+    running_by_qos: {qos_or_None: gpus}. running_by_partition: the same GPUs by partition, needed
+    only for the partitions in partition_qos ({partition: qos}).
     """
     first = min(thresholds_ms)
     waiting = {threshold: False for threshold in thresholds_ms}
@@ -84,7 +98,7 @@ def classify_person(pending, running_by_qos, t_ms, caps, default_cap, thresholds
         ready = True
         if not job['cap_reason']:
             asked += job['gpus_total']
-        if _fits(job, running_by_qos, caps, default_cap):
+        if _fits(job, running_by_qos, caps, default_cap, partition_qos, running_by_partition):
             for threshold in thresholds_ms:
                 if age >= threshold:
                     waiting[threshold] = True
@@ -123,9 +137,9 @@ def _check_segment(row, excluded):
     return None, False
 
 
-def _entry(eligible, gpus, tasks, qos, cap_reason):
+def _entry(eligible, gpus, tasks, qos, cap_reason, partition=None):
     return {'eligible_ms': eligible, 'gpus_total': gpus, 'tasks': max(1, tasks or 1),
-            'qos': qos, 'cap_reason': cap_reason}
+            'qos': qos, 'cap_reason': cap_reason, 'partition': partition}
 
 
 def _step_ms(from_ms, to_ms):
@@ -158,24 +172,25 @@ def _segment_sql(conn):
 
 
 def _schedule(caps, default_cap, cap_history):
-    """Sorted [{from_ms, caps, default_cap}]; the first period starts at None (always)."""
+    """Sorted [{from_ms, caps, default_cap, partition_qos}]; the first period starts at None (always)."""
     if not cap_history:
         cap_history = [{'from_ms': None, 'caps': caps or {}, 'default_cap': default_cap}]
     periods = sorted(({'from_ms': p['from_ms'], 'caps': dict(p['caps'] or {}),
-                       'default_cap': p.get('default_cap')} for p in cap_history),
+                       'default_cap': p.get('default_cap'),
+                       'partition_qos': dict(p.get('partition_qos') or {})} for p in cap_history),
                      key=lambda p: -1 if p['from_ms'] is None else p['from_ms'])
     periods[0]['from_ms'] = None
     return periods
 
 
 def _caps_at(schedule, t_ms):
-    """(caps, default_cap) in force at t_ms."""
+    """(caps, default_cap, partition_qos) in force at t_ms."""
     period = schedule[0]
     for candidate in schedule[1:]:
         if candidate['from_ms'] > t_ms:
             break
         period = candidate
-    return period['caps'], period['default_cap']
+    return period['caps'], period['default_cap'], period['partition_qos']
 
 
 def _rules(caps, default_cap, excluded_partitions, thresholds_h, cap_history=None):
@@ -185,13 +200,15 @@ def _rules(caps, default_cap, excluded_partitions, thresholds_h, cap_history=Non
 
 
 def _instant_observed(conn, t_ms, excluded, first_threshold):
-    """Pending entries, running GPUs and per-job verdicts at one observed instant."""
+    """Pending entries, running GPUs by QOS and by partition, and per-job verdicts at one observed instant."""
     pending, running, verdicts = defaultdict(list), defaultdict(Counter), defaultdict(list)
+    by_partition = defaultdict(Counter)
     for row in conn.execute(_segment_sql(conn), (t_ms, t_ms)):
         user = row['user'] or 'unknown'
         if row['state'] == 'RUNNING':
             if (row['req_gpus'] or 0) > 0:
                 running[user][row['qos']] += row['req_gpus']
+                by_partition[user][row['partition']] += row['req_gpus']
             continue
         failed, cap_reason = _check_segment(row, excluded)
         age = t_ms - row['eligible_time_ms'] if isinstance(row['eligible_time_ms'], int) else None
@@ -200,17 +217,18 @@ def _instant_observed(conn, t_ms, excluded, first_threshold):
         entry = None
         if failed is None:
             entry = _entry(row['eligible_time_ms'], row['req_gpus'], row['array_task_count'],
-                           row['qos'], cap_reason)
+                           row['qos'], cap_reason, row['partition'])
             pending[user].append(entry)
         if row['state'] == 'PENDING' and (row['req_gpus'] or 0) > 0:
             verdicts[user].append({'job_id': row['job_id'], 'reason': row['reason'],
                                    'age_ms': age, 'gpus': row['req_gpus'], 'qos': row['qos'],
                                    'partition': row['partition'], 'failed': failed,
                                    '_entry': entry})
-    return pending, running, verdicts
+    return pending, running, by_partition, verdicts
 
 
 def _instant_accounting(conn, t_ms, excluded, first_threshold):
+    # A rough estimate: default cap for everyone, so no partition caps either.
     pending, running, verdicts = defaultdict(list), defaultdict(Counter), defaultdict(list)
     for row in conn.execute('SELECT job_id,user,partition,eligible_time_ms,req_gpus FROM queue_accounting '
                             'WHERE eligible_time_ms<=? AND pending_end_ms>? AND req_gpus>0', (t_ms, t_ms)):
@@ -228,7 +246,7 @@ def _instant_accounting(conn, t_ms, excluded, first_threshold):
     for row in _running_jobs(conn, t_ms, t_ms):
         if row['start_time_ms'] <= t_ms and (row['end_time_ms'] is None or row['end_time_ms'] > t_ms):
             running[row['user'] or 'unknown'][None] += row['req_gpus']
-    return pending, running, verdicts
+    return pending, running, {}, verdicts
 
 
 def _running_jobs(conn, first_ms, last_ms):
@@ -246,20 +264,22 @@ def explain(conn, t_ms, caps=None, default_cap=None, excluded_partitions=(), thr
     each pending GPU job the first rule it failed (None = counts)."""
     schedule, excluded, thresholds_ms = _rules(caps, default_cap, excluded_partitions, thresholds_h,
                                                cap_history)
-    caps, default_cap = _caps_at(schedule, t_ms)
+    caps, default_cap, partition_qos = _caps_at(schedule, t_ms)
     meta = conn.execute('SELECT cohort_start_ms,cutoff_ms FROM queue_accounting_meta WHERE id=1').fetchone()
     merged = pending_age.observed_ranges(conn, t_ms, t_ms + 1)
     source = pending_age.sources_for([t_ms], merged, meta)[0]
     users = {}
     if source != 'unknown':
         gather = _instant_observed if source == 'observed' else _instant_accounting
-        pending, running, verdicts = gather(conn, t_ms, excluded, thresholds_ms[0])
+        pending, running, by_partition, verdicts = gather(conn, t_ms, excluded, thresholds_ms[0])
         for user, jobs in verdicts.items():
             run = dict(running.get(user, {}))
-            result = classify_person(pending.get(user, []), run, t_ms, caps, default_cap, thresholds_ms)
+            in_partition = by_partition.get(user)
+            result = classify_person(pending.get(user, []), run, t_ms, caps, default_cap, thresholds_ms,
+                                     partition_qos, in_partition)
             for job in jobs:
                 entry = job.pop('_entry')
-                if entry is not None and not _fits(entry, run, caps, default_cap):
+                if entry is not None and not _fits(entry, run, caps, default_cap, partition_qos, in_partition):
                     job['failed'] = 'cap_reason' if entry['cap_reason'] else 'over_cap'
             status = ('waiting' if result['waiting'][thresholds_ms[0]]
                       else 'capped' if result['capped'] else 'not_counted')
@@ -274,6 +294,7 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
     schedule, excluded, thresholds_ms = _rules(caps, default_cap, excluded_partitions, thresholds_h,
                                                cap_history)
     known_qos = set().union(*(p['caps'] for p in schedule))
+    capped_partitions = set().union(*(p['partition_qos'] for p in schedule))
     first_threshold = thresholds_ms[0]
     keys = [f'w{h:g}' for h in sorted(thresholds_h)]
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -298,6 +319,7 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
 
     pending = [None] * n
     running = [None] * n
+    in_partitions = [None] * n  # running GPUs by partition, for capped_partitions only
     unclassified = Counter()
     unmapped = set()
 
@@ -307,10 +329,10 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
             slot = pending[i] = defaultdict(list)
         slot[user].append(entry)
 
-    def add_running(i, user, qos, gpus):
-        slot = running[i]
+    def add_running(i, user, qos, gpus, into=running):
+        slot = into[i]
         if slot is None:
-            slot = running[i] = defaultdict(Counter)
+            slot = into[i] = defaultdict(Counter)
         slot[user][qos] += gpus
 
     for row in segments:
@@ -326,6 +348,8 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
                 for i in range(i0, i1):
                     if sources[i] == 'observed':
                         add_running(i, user, qos, row['req_gpus'])
+                        if row['partition'] in capped_partitions:
+                            add_running(i, user, row['partition'], row['req_gpus'], in_partitions)
             continue
         failed, cap_reason = _check_segment(row, excluded)
         if failed not in (None, 'unclassified_reason'):
@@ -337,7 +361,8 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
             continue
         if qos is not None and qos not in known_qos:
             unmapped.add(qos)
-        entry = _entry(row['eligible_time_ms'], row['req_gpus'], row['array_task_count'], qos, cap_reason)
+        entry = _entry(row['eligible_time_ms'], row['req_gpus'], row['array_task_count'], qos, cap_reason,
+                       row['partition'])
         for i in range(i0, i1):
             if sources[i] == 'observed':
                 add_pending(i, user, entry)
@@ -378,11 +403,12 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
         (observed if source == 'observed' else from_accounting)[b] += 1
         if pending[i] is None:
             continue
-        run_at = running[i] or empty
-        caps, default_cap = _caps_at(schedule, t)
+        run_at, partitions_at = running[i] or empty, in_partitions[i] or empty
+        caps, default_cap, partition_qos = _caps_at(schedule, t)
         for user, jobs in pending[i].items():
             run = run_at.get(user, empty)
-            result = classify_person(jobs, run, t, caps, default_cap, thresholds_ms)
+            result = classify_person(jobs, run, t, caps, default_cap, thresholds_ms,
+                                     partition_qos, partitions_at.get(user))
             targets = [people[user]] + ([people_observed[user]] if source == 'observed' else [])
             if result['capped']:
                 for stats in targets:
@@ -414,11 +440,12 @@ def get_waiting(conn, from_ms, to_ms, tz_offset_min=0, now_ms=None, caps=None, d
     status = conn.execute('SELECT last_ms,max_gap_ms FROM queue_recorder_status WHERE id=1').fetchone()
     if status and 0 <= now_ms - status[0] <= status[1] and to_ms >= status[0]:
         as_of = status[0]
-        now_pending, now_running, _ = _instant_observed(conn, as_of, excluded, first_threshold)
+        now_pending, now_running, now_partitions, _ = _instant_observed(conn, as_of, excluded, first_threshold)
+        caps, default_cap, partition_qos = _caps_at(schedule, as_of)
         counts = [0] * len(thresholds_ms)
         for user, jobs in now_pending.items():
-            result = classify_person(jobs, dict(now_running.get(user, {})), as_of,
-                                     *_caps_at(schedule, as_of), thresholds_ms)
+            result = classify_person(jobs, dict(now_running.get(user, {})), as_of, caps, default_cap,
+                                     thresholds_ms, partition_qos, now_partitions.get(user))
             for k, threshold in enumerate(thresholds_ms):
                 counts[k] += result['waiting'][threshold]
             if result['waiting'][first_threshold]:

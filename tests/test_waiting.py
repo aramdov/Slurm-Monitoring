@@ -336,6 +336,48 @@ class Waiting(unittest.TestCase):
         self.assertEqual(after['users']['b']['status'], 'capped')
         self.assertEqual(after['users']['b']['jobs'][0]['failed'], 'over_cap')
 
+    # A partition QOS (premium_gpu24 on premium) sets the cap for jobs in that partition. Their GPUs
+    # count in both QOSes: scontrol show assoc_mgr showed one user's 9 premium GPUs under each.
+    PREMIUM = [{'from_ms': None, 'caps': {'researcher': 14, 'premium_gpu24': 24}, 'default_cap': 14,
+                'partition_qos': {'premium': 'premium_gpu24'}}]
+
+    def test_partition_qos_cap(self):
+        jobs = [
+            running('ra', 'a', 20, partition='premium'), job('pa', 'a', partition='premium'),
+            running('rb', 'b', 24, partition='premium'), job('pb', 'b', partition='premium'),
+            running('rc', 'c', 14, partition='premium'), job('pc', 'c'),
+            running('rd', 'd', 14), job('pd', 'd', partition='premium', req_gpus=24),
+            running('re', 'e', 20, partition='premium', qos=None), job('pe', 'e', partition='premium', qos=None),
+            running('rf', 'f', 14), job('pf', 'f', partition='research,premium'),
+            running('rg', 'g', 24, partition='premium'), job('pg', 'g', partition='research,premium'),
+        ]
+        self.polls(jobs, T0, T0 + 10 * M)
+        result = self.run_view(T0, T0 + 10 * M, cap_history=self.PREMIUM)
+        self.assertEqual(set(result['users']), {'a', 'd', 'e', 'f'})
+        for user in ('b', 'c', 'g'):
+            self.assertGreater(self.person(result, user)['capped_h'], 0, user)
+        self.assertEqual(self.person(result, 'a')['max_running_gpus'], 20)
+        users = w.explain(self.c, T0 + 5 * M, cap_history=self.PREMIUM)['users']
+        self.assertEqual({u for u in users if users[u]['status'] == 'waiting'}, {'a', 'd', 'e', 'f'})
+        self.assertEqual(users['b']['jobs'][0]['failed'], 'over_cap')
+        self.assertEqual(users['a']['running_by_qos'], {'researcher': 20})
+        live = self.run_view(T0, T0 + 10 * M + 1, now=T0 + 10 * M + 1, cap_history=self.PREMIUM)
+        self.assertEqual(live['current']['people_2h'], 4)
+
+    def test_partition_qos_without_a_gpu_cap_leaves_the_job_qos_cap(self):
+        self.polls([running('r', 'a', 14, partition='premium'), job('p', 'a', partition='premium')],
+                   T0, T0 + 10 * M)
+        periods = [{**self.PREMIUM[0], 'caps': {'researcher': 14, 'premium_gpu24': None}}]
+        self.assertEqual(self.run_view(T0, T0 + 10 * M, cap_history=periods)['users'], {})
+
+    def test_partition_qos_applies_from_its_date(self):
+        self.polls([running('r', 'a', 20, partition='premium'), job('p', 'a', partition='premium')],
+                   T0, T0 + 2 * H)
+        periods = [{'from_ms': None, 'caps': {'researcher': 14}, 'default_cap': 14},
+                   {**self.PREMIUM[0], 'from_ms': T0 + H}]
+        result = self.run_view(T0, T0 + 2 * H, cap_history=periods)
+        self.assertEqual(result['users']['a']['w2'], [0, 60])
+
     def test_observed_only_numbers(self):
         self.accounting()
         estimate = self.person(self.run_view(T0, T0 + H), 'carol')
@@ -452,6 +494,9 @@ class CapHistoryConfig(unittest.TestCase):
         self.assertIsNone(live[0]['from_ms'])
         self.assertEqual(live[0]['caps']['researcher'], 35)
         self.assertEqual(live[-1]['caps']['researcher'], 14)
+        self.assertEqual(live[-1]['caps']['premium_gpu24'], 24)
+        self.assertEqual(live[-1]['partition_qos'], {'premium': 'premium_gpu24'})
+        self.assertEqual(live[1]['partition_qos'], {})
 
 if __name__ == '__main__':
     unittest.main()

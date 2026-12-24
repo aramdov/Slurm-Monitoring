@@ -61,6 +61,8 @@ WAITING_THRESHOLDS_H = (2, 24)
 # Each period applies from "from" until the next period; the first has from=None.
 # When a cap changes, add a period. The time is in `sacctmgr list transactions`.
 # default_cap is used when a job's QOS is unknown (rows recorded before the qos column).
+# partition_qos {partition: qos} lists partitions whose own QOS (scontrol show partition, QoS=) has a
+# GPU cap. That cap replaces the cap of the job's QOS for jobs in the partition.
 _CAPS_BEFORE_2026_11_25 = {
     "researcher": 35, "pi": 16, "student": 1, "admin": 64, "golf": 16, "normal": None,
     "research8_fullnode_guard": None,
@@ -70,17 +72,23 @@ WAITING_QOS_GPU_CAP_HISTORY = [
     # researcher 35 -> 14 (fairness trial with Hrant, sacctmgr transaction 2026-11-25T05:08:55-08:00).
     {"from": "2026-11-25T05:08:55-08:00",
      "caps": {**_CAPS_BEFORE_2026_11_25, "researcher": 14}, "default_cap": 14},
+    # premium_gpu24 added (sacctmgr transaction 2026-11-25T13:09:17-08:00) as the QOS of partition premium.
+    # Jobs there are still recorded as researcher. In use by 13:12:59, when a user started a 15th GPU.
+    {"from": "2026-11-25T13:09:17-08:00",
+     "caps": {**_CAPS_BEFORE_2026_11_25, "researcher": 14, "premium_gpu24": 24}, "default_cap": 14,
+     "partition_qos": {"premium": "premium_gpu24"}},
 ]
 
 
 def parse_cap_history(periods):
-    """[{from: ISO-with-offset | None, caps, default_cap}] -> sorted [{from_ms, caps, default_cap}]."""
+    """[{from: ISO-with-offset | None, caps, default_cap, partition_qos?}] -> the same with from_ms, sorted."""
     out = []
     for period in periods:
         start = period.get("from")
         from_ms = None if start is None else int(datetime.fromisoformat(start).timestamp() * 1000)
         out.append({"from_ms": from_ms, "caps": dict(period["caps"]),
-                    "default_cap": period.get("default_cap")})
+                    "default_cap": period.get("default_cap"),
+                    "partition_qos": dict(period.get("partition_qos") or {})})
     return sorted(out, key=lambda p: -1 if p["from_ms"] is None else p["from_ms"])
 
 

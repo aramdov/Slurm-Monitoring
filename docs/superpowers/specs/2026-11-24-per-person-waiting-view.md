@@ -48,6 +48,12 @@ A person **fits under their cap** for job `j` when
 `running GPUs of that person under j's QOS + GPUs per task of j <= cap of j's QOS`.
 A QOS with no per-user GPU cap always fits.
 
+**Partition QOS (added 2026-12-24).** If the job's partition has its own QOS with a per-user GPU
+cap, that cap replaces the one above, and only GPUs running in that partition count against it:
+`premium` uses `premium_gpu24`, 24 GPUs, since 2026-11-25 13:09 PST. Those GPUs still count toward
+the job's own QOS for the person's other jobs. A job that lists several partitions fits if it fits
+in any of them. The mapping is `partition_qos` in `config.WAITING_QOS_GPU_CAP_HISTORY`.
+
 At instant `t`, for threshold `T`:
 
 - **Waiting**: the person has at least one job that qualifies at `T` and fits under the cap.
@@ -233,8 +239,8 @@ Default sort: Waiting (h), descending.
 2. **Numbers shift slightly with the range.** The step grows with the range, so the same day
    can read a little differently in a 7-day and a 90-day view.
 3. **One reason per job.** A job that shows `Priority` may also be blocked by something we
-   cannot see (a partition QOS, an association limit, a node feature). The cap rule covers
-   only the per-user GPU cap of the job's QOS.
+   cannot see (an association limit, a node feature, a partition QOS missing from
+   `partition_qos`). The cap rule covers only the per-user GPU cap.
 4. **Caps are a config snapshot.** If the cap changes, past days are re-read with the new
    cap. The API echoes the caps used so the page can show them.
 5. **The accounting estimate is rough, in both directions.** It cannot drop jobs held back
