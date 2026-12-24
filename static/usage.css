@@ -45,6 +45,7 @@ body.usage-page {
 
 .preset-group {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.25rem;
   margin-left: 0.25rem;
 }
@@ -1106,3 +1107,20 @@ body.usage-page {
 }
 .waiting-jobs td.counts { color: #4ade80; }
 .waiting-jobs td.skipped { color: var(--text-muted); }
+
+/* ── Narrow windows ───────────────────────────────────────────
+   The user list is 504px wide. Below 960px that leaves the charts under about 220px, so the
+   list goes below them and the whole layout scrolls. Keep this block last: it overrides the
+   rules above. */
+@media (max-width: 960px) {
+  .usage-layout { flex-direction: column; overflow-y: auto; }
+  .usage-main { flex: none; overflow: visible; }
+  .usage-sidebar { width: auto; border-left: none; border-top: 1px solid var(--border); }
+}
+
+@media (max-width: 600px) {
+  .hero-block { flex-direction: column; }
+  .hero-left { width: auto; padding-right: 0; border-right: none; }
+  .chart-container { flex: none; }
+  .waiting-table-block { margin-left: 0; }
+}
