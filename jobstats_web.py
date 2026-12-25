@@ -664,7 +664,7 @@ def _ts_args():
     step_arg, agg = request.args.get("step", ""), request.args.get("agg", "")
     if step_arg == "auto":
         requested = None
-    elif step_arg.isdigit() and int(step_arg) in jobstats_prom.STEPS:
+    elif re.fullmatch(r"[0-9]{1,4}", step_arg) and int(step_arg) in jobstats_prom.STEPS:
         requested = int(step_arg)
     else:
         return None, _error("step must be 30, 60, 120, 300 or auto", 400)

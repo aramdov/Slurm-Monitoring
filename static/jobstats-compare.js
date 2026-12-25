@@ -24,7 +24,9 @@
 
   // container: element to fill. body: the route's JSON. Returns {redraw} for a changed width.
   function render(container, body) {
-    const span = Math.max(1, body.span_s);
+    // A long job without samples must not squeeze the others into a corner.
+    const drawn = body.jobs.filter((j) => j.points.length);
+    const span = Math.max(1, ...(drawn.length ? drawn : body.jobs).map((j) => j.span_s));
     const axis = C.tsTimeAxis(span);
     const what = body.agg === "max" ? "mean of per-GPU peaks" : "mean across GPUs";
     let width = 0, charts = [];

@@ -107,7 +107,11 @@
     return box;
   }
 
-  const rowByKey = (key) => st.data && st.data.jobs.find((r) => r.key === key);
+  let rowIndex = { data: null, map: new Map() };
+  function rowByKey(key) {
+    if (rowIndex.data !== st.data) rowIndex = { data: st.data, map: new Map(st.data.jobs.map((r) => [r.key, r])) };
+    return rowIndex.map.get(key);
+  }
 
   function setPicks(next) {
     picks = next;
@@ -377,11 +381,14 @@
     renderStats(rows, C.aggregate(rows));
   }
 
+  // Kept in the history entry, so a page's back link still works after Back and Forward.
+  const cameFrom = () => ({ from: $("#js-compareview").hidden ? "list" : "compare" });
+  const backFrom = () => (history.state && history.state.from) || null;
+
   // Same route a job link takes: in place with history, or a new tab on Ctrl/Cmd.
   function openJob(r, newTab) {
     if (newTab) { window.open(jobHref(r), "_blank", "noopener"); return; }
-    history.pushState(null, "", jobHref(r));
-    st.fromList = true;
+    history.pushState(cameFrom(), "", jobHref(r));
     window.scrollTo(0, 0);
     route();
   }
@@ -798,14 +805,13 @@
     cmpSeq++;
     jobSeq++;
     cmpChart = null;
-    st.fromCompare = true;
     $("#js-main").hidden = true;
     $("#js-jobview").hidden = true;
     const v = $("#js-compareview");
     v.hidden = false;
     const back = el("a", { href: "jobstats", class: "js-back" }, "← all jobs");
     back.addEventListener("click", (e) => {
-      if (st.cmpFromList) { e.preventDefault(); history.back(); }
+      if (backFrom()) { e.preventDefault(); history.back(); }
     });
     if (want.error) {
       v.replaceChildren(el("p", null, back), el("p", { class: "js-msg bad" }, want.error));
@@ -839,7 +845,7 @@
     async function load() {
       const seq = ++cmpSeq;
       const search = C.compareSearch(want.jobs, res.value, agg.value);
-      history.replaceState(null, "", location.pathname + search);
+      history.replaceState(history.state, "", location.pathname + search);
       btn.disabled = true;
       status.className = "js-ts-status";
       status.textContent = "Loading…";
@@ -918,9 +924,9 @@
     const v = $("#js-jobview");
     v.hidden = false;
     const back = el("a", { href: "jobstats", class: "js-back" },
-      st.fromList && st.fromCompare ? "← comparison" : "← all jobs");
+      backFrom() === "compare" ? "← comparison" : "← all jobs");
     back.addEventListener("click", (e) => {
-      if (st.fromList) { e.preventDefault(); history.back(); }
+      if (backFrom()) { e.preventDefault(); history.back(); }
     });
     v.replaceChildren(el("p", null, back), el("p", { class: "js-dim" }, "Loading job " + jobid + "…"));
     let res, body = null;
@@ -1013,7 +1019,6 @@
     if (p.has("job")) { showJob(p.get("job"), p.get("submit") || ""); return; }
     const want = C.parseCompare(location.search);
     if (want) { showCompare(want, false); return; }
-    st.fromList = st.fromCompare = st.cmpFromList = false;
     jobSeq++;                                // drop any detail or compare response still in flight
     cmpSeq++;
     cmpChart = null;
@@ -1163,8 +1168,7 @@
   $("#js-cmp-clear").addEventListener("click", () => setPicks([]));
   $("#js-cmp-go").addEventListener("click", () => {
     if (picks.length < 2) return;
-    history.pushState(null, "", location.pathname + C.compareSearch(picks, "auto", "avg"));
-    st.cmpFromList = true;
+    history.pushState(cameFrom(), "", location.pathname + C.compareSearch(picks, "auto", "avg"));
     window.scrollTo(0, 0);
     showCompare(C.parseCompare(location.search), true);
   });
@@ -1175,8 +1179,7 @@
     const a = e.target.closest("a[data-job]");
     if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    history.pushState(null, "", a.getAttribute("href"));
-    st.fromList = true;
+    history.pushState(cameFrom(), "", a.getAttribute("href"));
     window.scrollTo(0, 0);
     route();
   });

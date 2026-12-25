@@ -896,6 +896,7 @@ class CompareRouteTests(RouteTestBase):
             self.assertEqual(self.get(self.pair(), jobs).status_code, 400, jobs)
         good = f"{ok},7_1@{self.S}"
         self.assertEqual(self.get(self.pair(), good, step="45").status_code, 400)
+        self.assertEqual(self.get(self.pair(), good, step="%C2%B3").status_code, 400)      # a superscript 3
         self.assertEqual(self.get(self.pair(), good, agg="min").status_code, 400)
         self.assertEqual(self.calls, [])
 

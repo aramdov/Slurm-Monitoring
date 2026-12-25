@@ -25,4 +25,4 @@ Not part of this plan: merging into `bcm11-jobstats`, restarting `slurm-dashboar
   Tests in `tests/test_jobstats_js.py`.
 - [x] **4. Charts and page.** `static/jobstats-compare.js`, then the checkbox column, bar, routing and page in
   `jobstats.js`, with markup, styles and `?v=` tags.
-- [ ] **5. Verify.** `scripts/verify.sh`, a private copy with real clicks, then the branch review.
+- [x] **5. Verify.** `scripts/verify.sh`, a private copy with real clicks, then the branch review.

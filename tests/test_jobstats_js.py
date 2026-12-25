@@ -1109,7 +1109,8 @@ global.addEventListener = (t, f) => { (winListeners[t] = winListeners[t] || []).
 global.scrollTo = () => {};
 global.location = { search: START_SEARCH, pathname: '/jobstats' };
 const setUrl = (u) => { const i = u.indexOf('?'); location.search = i < 0 ? '' : u.slice(i); };
-global.history = { replaceState: (a, b, u) => setUrl(u), pushState: (a, b, u) => setUrl(u), back() {} };
+const backs = [];
+global.history = { state: null, replaceState(a, b, u) { this.state = a; setUrl(u); }, pushState(a, b, u) { this.state = a; setUrl(u); }, back() { backs.push(location.search); } };
 const fetches = [];
 global.fetch = (url) => new Promise((resolve) => fetches.push({ url, resolve }));
 const scatterCalls = [];
@@ -1376,6 +1377,13 @@ class JsCompareChartTests(unittest.TestCase):
         self.assertEqual(vis[0][0][0], "visible")
         self.assertEqual(after[:2], [["hidden"], ["hidden"]])
 
+    def test_x_range_ignores_jobs_without_points(self):
+        js = "return cls(cards[0], 'js-cmp-line').map(p => p.attrs.d);"
+        jobs = self.BODY["jobs"]
+        alone = self.render(cmp_body(jobs[:2]), js)
+        self.assertEqual(self.render(cmp_body(jobs[:2] + [cmp_job("9", [], span=400000, seen=0)]), js), alone)
+        self.assertEqual(self.render(cmp_body([cmp_job("9", [], seen=0)]), "return cards.length;"), 1)
+
     def test_isolated_points_are_dots(self):
         # BODY job 1: 60 and 120 s join, 600 s stands alone; job 2: 60 and 300 s both stand alone
         out = self.render(self.BODY, "return cards.map(c => cls(c, 'js-cmp-dot').length);")
@@ -1457,6 +1465,31 @@ class JsComparePageTests(unittest.TestCase):
                            f"?compare={a},{b}")
         self.assertIn("Prometheus unreachable", out[0])
         self.assertEqual(out[1], 0)
+
+    def test_back_link_survives_back_then_forward(self):
+        out = self.run_cmp(
+            "await respond(list()); tick(A, true); tick(B, true); press($('#js-cmp-go')); await respond(RESP);"
+            "const url = location.search, state = history.state;"
+            "history.state = null; setUrl('/jobstats'); popstate();"                  # Back
+            "history.state = state; setUrl('/jobstats' + url); popstate();"            # Forward
+            "let stopped = false; const back = find($('#js-compareview'), 'a')[0];"
+            "back.listeners.click.forEach(f => f({preventDefault() { stopped = true; }})); return [stopped, backs.length];")
+        self.assertEqual(out, [True, 1])
+
+    def test_boxes_follow_ticks_filters_and_the_cap(self):
+        out = self.run_cmp(
+            "const boxes = () => find($('#js-jobs').tBodies[0], 'input');"
+            "const on = () => boxes().filter(b => b.checked).map(b => b.attrs['data-pick']);"
+            "const open = () => boxes().filter(b => !('disabled' in b.attrs)).length;"
+            "await respond(list()); const free = boxes().filter(b => !('disabled' in b.attrs)).map(b => b.attrs['data-pick']);"
+            "tick(A, true); tick(B, true); click('#js-gpus', 'all'); const two = on();"
+            "click('#js-range', '30d'); await respond(list()); const range = on();"
+            "free.filter(k => k !== A && k !== B).slice(0, 2).forEach(k => tick(k, true)); click('#js-gpus', 'all');"
+            "return [free.length, two, range, on().length, open()];")
+        self.assertGreater(out[0], 4)
+        self.assertEqual(sorted(out[1]), sorted(self.keys()))
+        self.assertEqual(sorted(out[2]), sorted(self.keys()))
+        self.assertEqual(out[3:], [4, 4])          # at the cap only the ticked boxes stay enabled
 
     def test_no_checkboxes_without_prometheus(self):
         out = self.run_cmp("const boxes = () => find($('#js-jobs').tBodies[0], 'input').length;"

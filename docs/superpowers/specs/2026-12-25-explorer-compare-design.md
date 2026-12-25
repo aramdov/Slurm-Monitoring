@@ -66,7 +66,7 @@ From top to bottom:
    and stored SM. It is filled by the Draw response; before that it lists only the job ids from the URL.
 4. One status line: the step used, the aggregation, and whether the server coarsened the step.
 5. One small chart per job, stacked, in the order ticked. All share the same x range (0 to the longest
-   job) and the same y range (0 to 100 %), so shapes line up vertically.
+   job that has samples) and the same y range (0 to 100 %), so shapes line up vertically.
    The last response stays in memory. Coming back to the same URL from a job page redraws it without a
    request. If the server is busy (503 with `Retry-After`), the press is retried up to 3 times, as the
    Explorer's own load does.
