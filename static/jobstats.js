@@ -13,7 +13,7 @@
   const MEMBER_LIMIT = 200;
 
   const DEF = { range: "7d", from: null, to: null, q: "", gpus: "all", mingh: 0, metric: "gpu_pct", below: null, above: null,
-                sort: "end", dir: "desc", view: "jobs", by: "name", per: false, gsort: "gpu_hours", gdir: "desc",
+                sort: "end", dir: "desc", view: "jobs", by: "family", per: false, gsort: "gpu_hours", gdir: "desc",
                 size: "gpuh", split: "0", x: "gpu_pct", y: "sm" };
   const AXIS_KEYS = C.SCATTER_AXES.map((a) => a.key);
   const st = Object.assign({}, DEF, { limit: PAGE, glimit: GPAGE, data: null, open: new Set(), cache: null });

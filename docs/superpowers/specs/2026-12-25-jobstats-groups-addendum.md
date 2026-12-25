@@ -376,7 +376,7 @@ No real user names or job names in fixtures.
 
 1. Take the hex id rule? Recommended yes. Small gain in hours, removes junk rows, no workload
    merge found.
-2. Is `TIMEOUT` a failure? Proposed no. It holds 8,186 GPU-h in 30 days, so the answer moves the
+2. Is `TIMEOUT` a failure? Settled 2026-12-25: no; the owner left it to our judgement. It holds 8,186 GPU-h in 30 days, so the answer moves the
    failed figure a lot.
 3. Short means under 60 s (the collector's own cut). 300 s would count 13,341 jobs instead of
    7,065. Proposed 60.

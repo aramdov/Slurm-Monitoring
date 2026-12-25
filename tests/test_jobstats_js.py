@@ -1829,6 +1829,13 @@ class JsRedesignTests(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertIn("2 users", merged[0])
 
+    def test_groups_open_on_name_family(self):
+        start = ("await show([demo('alice','demo-1',5),demo('alice','demo-2',5)]); const n = rows().length;")
+        self.assertEqual(self.page(start + "return [n, location.search];", "?view=groups"), [1, "?view=groups"])
+        out = self.page(start + "click('#js-by','name'); return [n, rows().length, location.search];", "?view=groups")
+        self.assertEqual(out, [1, 2, "?view=groups&by=name"])
+        self.assertEqual(self.page(start + "return n;", "?view=groups&by=name"), 2)
+
     def test_fold_only_small_family_tail(self):
         start = ("await show([demo('alice','demo-a',1),demo('alice','demo-b',0.5),demo('alice','demo-c',0)]);")
         out = self.page(start + "const a = rows().map(text); fire(rows()[1].children[0].children[0]);"
@@ -1836,8 +1843,8 @@ class JsRedesignTests(unittest.TestCase):
         self.assertEqual(len(out[0]), 2)
         self.assertIn("2 smaller groups, 0.50 GPU-h", out[0][1])
         self.assertIn("demo-c", out[1])
-        self.assertEqual(out[2], "?view=groups&by=family")
-        for query in ("", "&by=array", "&by=family&gdir=asc", "&by=family&gsort=jobs"):
+        self.assertEqual(out[2], "?view=groups")
+        for query in ("&by=name", "&by=array", "&by=family&gdir=asc", "&by=family&gsort=jobs"):
             self.assertEqual(self.page(start + "return rows().length;", "?view=groups" + query), 3)
         one = self.page(start + "return text(body);", "?view=groups&by=family&q=demo-b")
         self.assertIn("demo-b", one)

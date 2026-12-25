@@ -86,7 +86,7 @@ Over-requesting hours and job count share one column. Sort uses hours.
 Other options include job states, summarized share, spread, SM, DRAM, OCC, FP32 and INT.
 Power, CPU efficiency, memory peaks, FP16, FP64 and coverage are available too.
 
-Exact name remains the default. Per user splits groups and scatter colors by owner.
+Name family is the default (owner decision, 2026-12-25); links without `by` now open on it, and `by=name` gives exact names. Per user splits groups and scatter colors by owner.
 The group key identifies the row. The label supplies its text.
 Family grouping can merge sizes and versions. Inspect the names when in doubt.
 Only family groups sorted by descending GPU-h fold the tail.
