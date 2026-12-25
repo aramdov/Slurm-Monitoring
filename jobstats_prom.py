@@ -25,6 +25,7 @@ MAX_POINTS = 5000                                   # per line for jobs up to 8 
 GIB = 1 / 1024 ** 3                                 # "GB" on this page is 1024^3 bytes, as in the tables (fmtGB)
 
 QUERY_TIMEOUT_S = 10
+COMPARE_DEADLINE_S = 45                             # all queries of one compare request
 DEADLINE_S = 60                                     # per request; gunicorn kills a worker at 120 s
 READ_MAX = 32 * 1024 ** 2
 DIGITS = {"%": 1, "GB": 2, "cores": 2, "W": 0}
@@ -254,3 +255,42 @@ def fetch_job_series(url, raw_id, start, end, step_s, agg, selector="", deadline
 
     ordered = sorted(gpus.values(), key=lambda g: (g["host"], _minor_sort(g["minor"])))
     return {"step_s": step_s, "agg": agg, "start": start, "end": end, "gpus": ordered, "charts": charts}
+
+
+def fetch_compare_series(url, jobs, step_s, agg, selector="", deadline_s=COMPARE_DEADLINE_S):
+    """SM activity of several jobs at one step. jobs: [(raw_id, start, end)]. Returns, in the same order,
+    {"gpus_seen": n, "points": [[seconds since start, mean, min, max, GPUs reporting], ...]}, in percent.
+
+    A point covers the step before it, so each range runs to the first whole step at or after the job's
+    end; otherwise the last partial window, or all of a job shorter than one step, would be lost. That
+    last point is placed at the job's end."""
+    queries = [build_queries(raw_id, step_s, agg, selector)["sm"] for raw_id, _, _ in jobs]
+    scale = next(c["scale"] for c in CHARTS if c["name"] == "sm")
+    if not _slot.acquire(blocking=False):
+        raise PromError("another time-series request is running; try again", busy=True)
+    try:
+        t_end = time.monotonic() + deadline_s
+        results = []
+        for promql, (_, start, end) in zip(queries, jobs):
+            remaining = t_end - time.monotonic()
+            if remaining <= 0:
+                raise PromError("Prometheus queries timed out")
+            steps = max(1, -(-(end - start) // step_s))
+            results.append(query_range(url, promql, start, start + steps * step_s, step_s,
+                                       min(QUERY_TIMEOUT_S, remaining)))
+    finally:
+        _slot.release()
+
+    out = []
+    for result, (_, start, end) in zip(results, jobs):
+        by_time, seen = {}, set()
+        for series in result:
+            pts = _points_of(series, scale, 4)
+            if pts:
+                seen.add(_gpu_key(series.get("metric") or {}))
+            for t, v in pts:
+                by_time.setdefault(t, []).append(v)
+        points = [[min(t, end) - start, round(sum(v) / len(v), 1), round(min(v), 1), round(max(v), 1), len(v)]
+                  for t, v in sorted(by_time.items())]
+        out.append({"gpus_seen": len(seen), "points": points})
+    return out

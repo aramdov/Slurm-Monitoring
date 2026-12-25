@@ -200,3 +200,24 @@ svg.js-strip .med { stroke: #f4f4f5; stroke-width: 2.4; }
 .js-sc-tip[hidden] { display: none; }
 .js-sc-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .js-sc-ax { display: inline-flex; align-items: center; gap: 4px; }
+
+/* Compare: ticked jobs, and the page of stacked charts */
+.js-pick { width: 1%; }
+.js-pick input { margin: 0; vertical-align: middle; cursor: pointer; }
+.js-pick input:disabled { cursor: not-allowed; opacity: 0.35; }
+.js-cmpbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0; padding: 8px 12px;
+  background: var(--surface); border: 1px solid var(--accent); border-radius: 4px; }
+.js-cmpbar[hidden] { display: none; }
+.js-cmp-chip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.js-cmp-go { font-weight: 600; }
+.js-cmp-go:disabled { opacity: 0.55; cursor: default; }
+.js-cmp-ctl { margin: 10px 0; }
+.js-cmp-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.js-cmp-card .js-ts-head { flex-wrap: wrap; }
+.js-cmp-card .js-ts-title { overflow-wrap: anywhere; }
+.js-cmp-notes { color: var(--warn); font-size: 11px; margin-top: 2px; }
+.js-cmp-empty { min-height: 60px; }
+.js-cmp-band { opacity: 0.25; stroke: none; }
+.js-cmp-miss { fill: var(--warn); opacity: 0.16; }
+.js-cmp-end { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.js-cmp-read { min-height: 1.4em; }

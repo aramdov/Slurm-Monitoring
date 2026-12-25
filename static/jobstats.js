@@ -87,9 +87,54 @@
   const share = (v) => (v == null ? DASH : C.fmtPct(v * 100, 0));
   const MEAN_TITLE = "GPU-time weighted mean over jobs with a summary";
 
+  // ------------------------------------------------------------------ ticked jobs (Compare)
+
+  // Kept outside DEF: Reset and range changes must not untick jobs.
+  let picks = [];
+
+  function pickState(r) {
+    const checked = picks.some((p) => p.key === r.key);
+    const why = C.compareBlock(r) ||
+      (!checked && picks.length >= C.COMPARE_MAX ? "Compare takes up to " + C.COMPARE_MAX + " jobs" : null);
+    return { checked, why };
+  }
+
+  function pickBox(r) {
+    const s = pickState(r);
+    const box = el("input", { type: "checkbox", "data-pick": r.key, "aria-label": "Compare job " + r.jobid,
+                              title: s.why || "Add to Compare", disabled: !!s.why });
+    box.checked = s.checked;
+    return box;
+  }
+
+  const rowByKey = (key) => st.data && st.data.jobs.find((r) => r.key === key);
+
+  function setPicks(next) {
+    picks = next;
+    $("#js-cmpbar").hidden = !picks.length;
+    $("#js-cmp-go").disabled = picks.length < 2;
+    $("#js-cmp-go").textContent = picks.length < 2 ? "Compare (tick another job)" : "Compare " + picks.length + " jobs";
+    $("#js-cmp-chips").replaceChildren(...picks.map((p) => {
+      const chip = el("button", { type: "button", class: "js-chip js-cmp-chip", title: p.name + "\nClick to remove" },
+        p.jobid + " " + p.name + " ×");
+      chip.addEventListener("click", () => setPicks(picks.filter((x) => x.key !== p.key)));
+      return chip;
+    }));
+    // Update the boxes in place, so ticking keeps the keyboard focus and the scroll position.
+    document.querySelectorAll("input[data-pick]").forEach((box) => {
+      const r = rowByKey(box.dataset.pick);
+      if (!r) return;
+      const s = pickState(r);
+      box.checked = s.checked;
+      box.disabled = !!s.why;
+      box.title = s.why || "Add to Compare";
+    });
+  }
+
   // ------------------------------------------------------------------ columns
 
   const COLS = [
+    { k: "pick", h: "", nosort: true, cls: "js-pick", cell: pickBox },
     { k: "jobid", h: "Job ID", cell: jobLink, tot: () => "Visible" },
     { k: "user", h: "User", cls: "user", cell: (r) => r.user || DASH },
     { k: "name", h: "Name", cls: "name", cell: (r) => r.name, title: (r) => r.name,
@@ -119,8 +164,10 @@
     { k: "summary_state", h: "Summary", cell: pill,
       tot: (a) => "ok " + C.fmtNum(a.states.ok || 0) + " of " + C.fmtNum(a.jobs) },
   ];
-  const COLKEYS = COLS.map((c) => c.k);
+  const COLKEYS = COLS.filter((c) => !c.nosort).map((c) => c.k);
   const MEMBER_COLS = COLS.filter((c) => !["gpu_mem_peak_pct", "cpu_mem_peak_pct", "power_w"].includes(c.k));
+  // No Prometheus, nothing to compare: drop the checkboxes.
+  const shownCols = (cols) => (st.data.timeseries ? cols : cols.filter((c) => c.k !== "pick"));
 
   function rowEl(r, cols) {
     const tr = el("tr");
@@ -134,6 +181,7 @@
   function sortHead(cols, key, dir, attr) {
     const tr = el("tr", { class: "js-head" });
     for (const c of cols) {
+      if (c.nosort) { tr.append(el("th", { class: c.cls || null }, c.h)); continue; }
       const on = c.k === key;
       const th = el("th", { class: c.n ? "n" : null, title: c.htitle || null,
                             "aria-sort": on ? (dir === "asc" ? "ascending" : "descending") : null });
@@ -347,11 +395,12 @@
   function renderJobs(rows) {
     const sorted = C.sortRows(rows, st.sort, st.dir);
     const agg = C.aggregate(rows);
+    const cols = shownCols(COLS);
     const table = $("#js-jobs");
     const thead = table.tHead;
-    thead.replaceChildren(sortHead(COLS, st.sort, st.dir, "data-k"));
+    thead.replaceChildren(sortHead(cols, st.sort, st.dir, "data-k"));
     const tot = el("tr", { class: "js-total" });
-    for (const c of COLS) {
+    for (const c of cols) {
       tot.append(el("th", { class: c.n ? "n" : null, title: c.tot && c.ttl ? c.ttl : null }, c.tot ? c.tot(agg, rows) : ""));
     }
     thead.append(tot);
@@ -359,9 +408,9 @@
     table.style.setProperty("--headh", thead.rows[0].getBoundingClientRect().height + "px");
     const body = table.tBodies[0];
     const frag = document.createDocumentFragment();
-    for (const r of sorted.slice(0, st.limit)) frag.append(rowEl(r, COLS));
+    for (const r of sorted.slice(0, st.limit)) frag.append(rowEl(r, cols));
     if (!sorted.length) {
-      frag.append(el("tr", null, el("td", { colspan: COLS.length, class: "js-dim" },
+      frag.append(el("tr", null, el("td", { colspan: cols.length, class: "js-dim" },
         "No jobs match. Clear the search or a filter, or widen the range.")));
     }
     body.replaceChildren(frag);
@@ -496,7 +545,7 @@
   }
 
   function memberTable(g) {
-    const cols = st.by === "name" ? MEMBER_COLS.filter((c) => c.k !== "name") : MEMBER_COLS;
+    const cols = shownCols(st.by === "name" ? MEMBER_COLS.filter((c) => c.k !== "name") : MEMBER_COLS);
     const rows = C.sortRows(g.rows, "end", "desc");
     const t = el("table", { class: "js-table" });
     const head = el("tr", { class: "js-head" });
@@ -738,14 +787,138 @@
     return section;
   }
 
+  // ------------------------------------------------------------------ compare page
+
+  let cmpSeq = 0;
+  let cmp = null;              // the drawn comparison: {search, body}; coming back to its URL redraws it
+  let cmpChart = null;
+
+  // draw: true only when the Explorer's Compare button opened the page.
+  function showCompare(want, draw) {
+    cmpSeq++;
+    jobSeq++;
+    cmpChart = null;
+    st.fromCompare = true;
+    $("#js-main").hidden = true;
+    $("#js-jobview").hidden = true;
+    const v = $("#js-compareview");
+    v.hidden = false;
+    const back = el("a", { href: "jobstats", class: "js-back" }, "← all jobs");
+    back.addEventListener("click", (e) => {
+      if (st.cmpFromList) { e.preventDefault(); history.back(); }
+    });
+    if (want.error) {
+      v.replaceChildren(el("p", null, back), el("p", { class: "js-msg bad" }, want.error));
+      return;
+    }
+    const res = el("select", { "aria-label": "Resolution" }, ...C.TS_STEPS.map(([val, label]) => el("option", { value: val }, label)));
+    res.value = want.step;
+    const agg = el("select", { "aria-label": "Aggregation" },
+      el("option", { value: "avg" }, "Average"), el("option", { value: "max" }, "Peak"));
+    agg.value = want.agg;
+    const syncAgg = () => {
+      agg.disabled = res.value === "30" || res.value === "auto";
+      agg.title = agg.disabled ? (res.value === "30" ? "30 s is one raw sample per point" : "auto always averages") : "";
+      if (agg.disabled) agg.value = "avg";
+    };
+    res.addEventListener("change", syncAgg);
+    syncAgg();
+    const btn = el("button", { type: "button", class: "js-ts-go" }, "Draw");
+    const status = el("p", { class: "js-ts-status", "aria-live": "polite" }, "Press Draw to load the charts.");
+    const table = el("div", { class: "js-tw js-tw-auto" });
+    const charts = el("div", { class: "js-cmp-charts" });
+    const ctl = (label, input) => el("label", { class: "js-ctl" }, el("span", { class: "js-lbl" }, label), input);
+
+    function show(body) {
+      status.className = "js-ts-status";
+      status.textContent = C.tsStepText(body) + ", the same for every job. Time counts from each job's start.";
+      table.replaceChildren(compareTable(body.jobs));
+      cmpChart = window.JobstatsCompare.render(charts, body);
+    }
+
+    async function load() {
+      const seq = ++cmpSeq;
+      const search = C.compareSearch(want.jobs, res.value, agg.value);
+      history.replaceState(null, "", location.pathname + search);
+      btn.disabled = true;
+      status.className = "js-ts-status";
+      status.textContent = "Loading…";
+      let body = null, failure = null;
+      for (let attempt = 0; ; attempt++) {
+        let r = null;
+        failure = null;
+        try {
+          r = await fetch("api/jobstats/compare?jobs=" + C.compareList(want.jobs) + "&step=" + res.value + "&agg=" + agg.value,
+                          { cache: "no-store" });
+          body = await r.json().catch(() => null);
+          if (!r.ok || !body || !Array.isArray(body.jobs)) {
+            failure = ((body && body.error) || r.statusText || "request failed") + " (" + r.status + ")";
+          }
+        } catch (e) {
+          failure = "Could not reach the server: " + e.message;
+        }
+        if (seq !== cmpSeq) return;
+        const wait = r && r.status === 503 && Number(r.headers.get("Retry-After"));
+        if (!wait || attempt >= 3) break;
+        status.textContent = "The server is busy, retrying in " + wait + " s…";
+        await new Promise((done) => setTimeout(done, wait * 1000));
+        if (seq !== cmpSeq) return;
+      }
+      btn.disabled = false;
+      if (failure) {
+        status.className = "js-ts-status bad";
+        status.textContent = failure;
+        charts.replaceChildren();
+        cmpChart = null;
+        return;
+      }
+      cmp = { search, body };
+      show(body);
+    }
+
+    btn.addEventListener("click", load);
+    table.append(compareTable(want.jobs));
+    v.replaceChildren(el("p", null, back), el("h2", { class: "js-jobtitle" }, "Compare SM activity"),
+      el("div", { class: "js-ts-bar js-cmp-ctl" }, ctl("Resolution", res), ctl("Aggregation", agg), btn),
+      table, status, charts);
+    if (draw) load();
+    else if (cmp && cmp.search === location.search) show(cmp.body);
+  }
+
+  // jobs: response entries, or bare {jobid, submit} before the first Draw.
+  function compareTable(jobs) {
+    const cols = [["Job ID"], ["User"], ["Name"], ["State"], ["GPUs", "n"], ["Elapsed", "n"],
+                  ["GPU %", "n", "From the stored job summary"], ["SM", "n", "From the stored job summary"]];
+    const body = el("tbody");
+    for (const j of jobs) {
+      const r = j.row;
+      const tr = el("tr", null, el("td", null, jobLink(j)));
+      if (r) {
+        tr.append(el("td", null, r.user || DASH), el("td", { class: "name", title: r.name }, r.name), el("td", null, stateCell(r.state)),
+          el("td", { class: "n" }, String(r.alloc_gpus)), el("td", { class: "n" }, C.fmtElapsed(r.elapsed_s)),
+          el("td", { class: "n" }, badge(r.gpu_pct)), el("td", { class: "n" }, C.fmtPct(r.sm)));
+      } else {
+        tr.append(el("td", { colspan: cols.length - 1, class: "js-dim" }, j.error || "not loaded yet"));
+      }
+      body.append(tr);
+    }
+    return el("table", { class: "js-table" },
+      el("thead", null, el("tr", { class: "js-head" }, ...cols.map(([h, cls, title]) => el("th", { class: cls || null, title: title || null }, h)))),
+      body);
+  }
+
   let jobSeq = 0;
   async function showJob(jobid, submit) {
     const seq = ++jobSeq;
     const current = () => seq === jobSeq;
+    cmpSeq++;                                // drop a comparison still in flight
+    cmpChart = null;
+    $("#js-compareview").hidden = true;
     $("#js-main").hidden = true;
     const v = $("#js-jobview");
     v.hidden = false;
-    const back = el("a", { href: "jobstats", class: "js-back" }, "← all jobs");
+    const back = el("a", { href: "jobstats", class: "js-back" },
+      st.fromList && st.fromCompare ? "← comparison" : "← all jobs");
     back.addEventListener("click", (e) => {
       if (st.fromList) { e.preventDefault(); history.back(); }
     });
@@ -838,9 +1011,14 @@
   function route() {
     const p = new URLSearchParams(location.search);
     if (p.has("job")) { showJob(p.get("job"), p.get("submit") || ""); return; }
-    st.fromList = false;
-    jobSeq++;                                // drop any detail response still in flight
+    const want = C.parseCompare(location.search);
+    if (want) { showCompare(want, false); return; }
+    st.fromList = st.fromCompare = st.cmpFromList = false;
+    jobSeq++;                                // drop any detail or compare response still in flight
+    cmpSeq++;
+    cmpChart = null;
     $("#js-jobview").hidden = true;
+    $("#js-compareview").hidden = true;
     $("#js-main").hidden = false;
     readUrl();
     syncControls();
@@ -913,6 +1091,7 @@
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (scatter && st.view === "scatter" && !$("#js-main").hidden) scatter.redraw();
+      if (cmpChart) cmpChart.redraw();
     }, 150);
   });
 
@@ -975,6 +1154,21 @@
     const tr = e.target.closest("tr.js-grow-row");
     if (tr && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleGroup(tr); }
   });
+
+  document.addEventListener("change", (e) => {
+    if (!e.target.matches("input[data-pick]")) return;
+    const r = rowByKey(e.target.dataset.pick);
+    if (r) setPicks(C.compareToggle(picks, r));
+  });
+  $("#js-cmp-clear").addEventListener("click", () => setPicks([]));
+  $("#js-cmp-go").addEventListener("click", () => {
+    if (picks.length < 2) return;
+    history.pushState(null, "", location.pathname + C.compareSearch(picks, "auto", "avg"));
+    st.cmpFromList = true;
+    window.scrollTo(0, 0);
+    showCompare(C.parseCompare(location.search), true);
+  });
+  setPicks([]);
 
   // Job links open the job view in place; the explorer state stays in the history entry behind it.
   document.addEventListener("click", (e) => {

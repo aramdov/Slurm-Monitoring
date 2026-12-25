@@ -578,7 +578,7 @@ class GpuOnlyTests(RouteTestBase):
             bodies = [self.client.get(self.URL + q).get_json() for q in ("", "&gpus=0", "&gpus=yes", "&gpus=", "&gpus=10")]
         base = dict(bodies[0])
         base.pop("generated_at")
-        self.assertEqual(set(bodies[0]), self.KEYS | {"gpu_only"})
+        self.assertEqual(set(bodies[0]), self.KEYS | {"gpu_only", "timeseries"})
         for b in bodies:
             b = dict(b)
             b.pop("generated_at")
@@ -828,6 +828,115 @@ class HardeningTests(RouteTestBase):
                 self.assertEqual(self.client.get("/api/jobstats/jobs?from=1793200000000&to=1793400000000").status_code, 200)
         self.assertEqual(len(fake.calls), 2)
         self.assertEqual(len(jw._explorer_cache), 0)
+
+
+class CompareRouteTests(RouteTestBase):
+    """GET /api/jobstats/compare. sacct and Prometheus are both faked."""
+
+    def setUp(self):
+        super().setUp()
+        self._url = config.PROMETHEUS_URL
+        config.PROMETHEUS_URL = "http://prom"
+        self.calls = []
+        self.raise_exc = None
+        self.sacct = None
+
+    def tearDown(self):
+        config.PROMETHEUS_URL = self._url
+
+    def fake_fetch(self, url, jobs, step_s, agg, selector="", deadline_s=45):
+        self.calls.append(dict(jobs=jobs, step_s=step_s, agg=agg))
+        if self.raise_exc:
+            raise self.raise_exc
+        return [{"gpus_seen": 1, "points": [[step_s, 50.0, 50.0, 50.0, 1]]} for _ in jobs]
+
+    def get(self, lines, jobs, step="auto", agg="avg"):
+        self.sacct = FakeSacct("".join(x + "\n" for x in lines))
+        with patch.object(jw, "run_capped", self.sacct), \
+                patch.object(jw.jobstats_prom, "fetch_compare_series", self.fake_fetch):
+            return self.client.get(f"/api/jobstats/compare?jobs={jobs}&step={step}&agg={agg}")
+
+    S = "1793000000"
+
+    def pair(self):
+        return [sacct_line(jobid="101"),
+                sacct_line(jobid="7_1", jobid_raw="102", start="1793000100", end=str(1793000100 + 48 * 3600))]
+
+    def test_one_step_from_the_longest_job_and_raw_ids(self):
+        r = self.get(self.pair(), f"101@{self.S},7_1@{self.S}")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.calls, [dict(jobs=[("101", 1793000100, 1793003700),
+                                                 ("102", 1793000100, 1793000100 + 48 * 3600)], step_s=120, agg="avg")])
+        body = r.get_json()
+        self.assertEqual((body["step_s"], body["requested_step"], body["coarsened"], body["span_s"]),
+                         (120, None, False, 48 * 3600))
+        self.assertEqual([j["jobid"] for j in body["jobs"]], ["101", "7_1"])
+        j = body["jobs"][0]
+        self.assertEqual((j["submit"], j["running"], j["span_s"], j["gpus_expected"], j["gpus_seen"], j["error"]),
+                         (1793000000, False, 3600, 1, 1, None))
+        self.assertEqual(j["row"]["name"], "train")
+        self.assertEqual(j["points"], [[120, 50.0, 50.0, 50.0, 1]])
+
+    def test_one_sacct_call(self):
+        self.get(self.pair(), f"101@{self.S},7_1@{self.S}")
+        self.assertEqual(len(self.sacct.calls), 1)
+        argv = self.sacct.calls[0][0]
+        self.assertEqual(argv[argv.index("-j") + 1], "101,7_1")
+
+    def test_effective_aggregation(self):
+        for step, agg, want in (("auto", "max", "avg"), ("30", "max", "avg"), ("300", "max", "max")):
+            body = self.get([sacct_line(jobid="101"), sacct_line(jobid="103")],
+                            f"101@{self.S},103@{self.S}", step, agg).get_json()
+            self.assertEqual((self.calls[-1]["agg"], body["agg"]), (want, want), step)
+
+    def test_bad_requests(self):
+        ok = f"101@{self.S}"
+        for jobs in ("", ok, f"{ok},{ok}", ",".join(f"{i}@{self.S}" for i in range(1, 6)), f"{ok},102",
+                     f"{ok},102@x", f"{ok},1;ls@{self.S}", f"{ok},102@5", f"{ok},"):
+            self.assertEqual(self.get(self.pair(), jobs).status_code, 400, jobs)
+        good = f"{ok},7_1@{self.S}"
+        self.assertEqual(self.get(self.pair(), good, step="45").status_code, 400)
+        self.assertEqual(self.get(self.pair(), good, agg="min").status_code, 400)
+        self.assertEqual(self.calls, [])
+
+    def test_bad_job_does_not_stop_the_others(self):
+        lines = [sacct_line(jobid="101"), sacct_line(jobid="104", tres="cpu=4,mem=1G,node=1"),
+                 sacct_line(jobid="105", state="PENDING", start="Unknown", end="Unknown", elapsed="0")]
+        body = self.get(lines, ",".join(f"{i}@{self.S}" for i in (104, 101, 105, 999))).get_json()
+        self.assertEqual([j["error"] for j in body["jobs"]],
+                         ["no GPU allocated", None, "job has not started", "job not found"])
+        self.assertEqual([len(j["points"]) for j in body["jobs"]], [0, 1, 0, 0])
+        self.assertIsNone(body["jobs"][3]["row"])
+        self.assertEqual(len(self.calls[0]["jobs"]), 1)
+
+    def test_points_cached_per_finished_job_and_row_read_fresh(self):
+        run = sacct_line(jobid="106", state="RUNNING", end="Unknown")
+        jobs = f"101@{self.S},106@{self.S}"
+        with patch.object(jw.time, "time", lambda: 1793010000.5):
+            self.get([sacct_line(jobid="101"), run], jobs, step="60")
+            jw._detail_cache.clear()
+            body = self.get([sacct_line(jobid="101", name="renamed"), run], jobs, step="60").get_json()
+        self.assertEqual([[j[0] for j in c["jobs"]] for c in self.calls], [["101", "106"], ["106"]])
+        self.assertEqual(self.calls[1]["jobs"][0][2], 1793010000)
+        self.assertEqual(body["jobs"][0]["row"]["name"], "renamed")
+        self.assertEqual(body["jobs"][0]["points"], [[60, 50.0, 50.0, 50.0, 1]])
+        self.assertTrue(body["jobs"][1]["running"])
+
+    def test_feature_off_and_prom_errors(self):
+        jobs = f"101@{self.S},7_1@{self.S}"
+        self.raise_exc = jw.jobstats_prom.PromError("busy", busy=True)
+        r = self.get(self.pair(), jobs)
+        self.assertEqual((r.status_code, r.headers["Retry-After"]), (503, "2"))
+        config.PROMETHEUS_URL = ""
+        self.assertEqual(self.get(self.pair(), jobs).status_code, 404)
+
+    def test_jobs_list_says_whether_time_series_exist(self):
+        now = int(time.time() * 1000)
+        for url, want in (("http://prom", True), ("", False)):
+            config.PROMETHEUS_URL = url
+            with patch.object(jw, "run_capped", FakeSacct(sacct_line() + "\n")):
+                body = self.client.get(f"/api/jobstats/jobs?from={now - 1000}&to={now}").get_json()
+            self.assertIs(body["timeseries"], want)
 
 
 class TimeseriesRouteTests(RouteTestBase):

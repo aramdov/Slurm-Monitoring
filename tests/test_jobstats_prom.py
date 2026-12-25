@@ -247,5 +247,58 @@ class FetchTests(unittest.TestCase):
         self.assertIn('cluster="slurm"', self.fake.requests[0]["form"]["query"])
 
 
+def _sm(host, minor, pairs):
+    return {"metric": {"instance": f"{host}:9445", "minor_number": minor}, "values": [[T0 + t, v] for t, v in pairs]}
+
+
+class CompareFetchTests(unittest.TestCase):
+    def fetch(self, fake=None, **kw):
+        self.fake = fake or FakeProm({})
+        args = dict(url="http://prom", jobs=[("1", T0, T0 + 600)], step_s=60, agg="avg")
+        args.update(kw)
+        with mock.patch.object(jp.urllib.request, "urlopen", self.fake):
+            return jp.fetch_compare_series(**args)
+
+    def test_one_sm_query_per_job(self):
+        out = self.fetch(jobs=[("1", T0, T0 + 600), ("2", T0 + 50, T0 + 650)], agg="max", selector='cluster="slurm"')
+        self.assertEqual(out, [{"gpus_seen": 0, "points": []}] * 2)
+        forms = [r["form"] for r in self.fake.requests]
+        self.assertEqual([f["query"] for f in forms],
+                         [jp.build_queries(j, 60, "max", 'cluster="slurm"')["sm"] for j in ("1", "2")])
+        self.assertEqual([(f["start"], f["end"], f["step"]) for f in forms],
+                         [(str(T0), str(T0 + 600), "60"), (str(T0 + 50), str(T0 + 650), "60")])
+
+    def test_mean_min_max_and_count(self):
+        out = self.fetch(FakeProm({"sm_util": [_sm("gpu07", "0", [(60, "0.10"), (120, "0.2")]),
+                                               _sm("gpu08", "0", [(60, "0.50")])]}))[0]
+        self.assertEqual(out, {"gpus_seen": 2, "points": [[60, 30.0, 10.0, 50.0, 2], [120, 20.0, 20.0, 20.0, 1]]})
+
+    def test_nan_is_not_zero(self):
+        out = self.fetch(FakeProm({"sm_util": [_sm("g", "0", [(60, "NaN")]), _sm("g", "1", [(60, "0.4")])]}))[0]
+        self.assertEqual(out, {"gpus_seen": 1, "points": [[60, 40.0, 40.0, 40.0, 1]]})
+
+    def test_job_shorter_than_step_keeps_its_last_window(self):
+        out = self.fetch(FakeProm({"sm_util": [_sm("g", "0", [(300, "0.11")])]}),
+                         jobs=[("1", T0, T0 + 201)], step_s=300)[0]
+        self.assertEqual(self.fake.requests[0]["form"]["end"], str(T0 + 300))
+        self.assertEqual(out["points"], [[201, 11.0, 11.0, 11.0, 1]])      # drawn at the job's end
+
+    def test_busy_and_deadline(self):
+        jp._slot.acquire()
+        try:
+            with self.assertRaises(jp.PromError) as cm:
+                self.fetch()
+            self.assertTrue(cm.exception.busy)
+        finally:
+            jp._slot.release()
+        clock = iter([0, 0, 46] + [46] * 50)
+        with mock.patch.object(jp.time, "monotonic", lambda: next(clock)):
+            with self.assertRaises(jp.PromError):
+                self.fetch(jobs=[("1", T0, T0 + 60), ("2", T0, T0 + 60)])
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertTrue(jp._slot.acquire(blocking=False))                  # released after the failure
+        jp._slot.release()
+
+
 if __name__ == "__main__":
     unittest.main()

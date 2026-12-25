@@ -6,7 +6,7 @@
   <base href="./" />
   <title>Slurm – Jobstats</title>
   <link rel="stylesheet" href="style.css" />
-  <link rel="stylesheet" href="jobstats.css?v=m8-gpu" />
+  <link rel="stylesheet" href="jobstats.css?v=m9-cmp" />
 </head>
 <body class="jobstats-page">
   <header class="header">
@@ -119,6 +119,12 @@
       </div>
       <div class="js-stats" id="js-stats" aria-live="polite"></div>
     </div>
+    <div class="js-cmpbar" id="js-cmpbar" hidden>
+      <span class="js-lbl">Compare SM over time</span>
+      <span class="js-inline" id="js-cmp-chips"></span>
+      <button type="button" id="js-cmp-go" class="js-cmp-go">Compare</button>
+      <button type="button" id="js-cmp-clear">Clear</button>
+    </div>
     <div class="js-msg" id="js-msg" hidden></div>
     <div class="js-warn" id="js-famwarn" hidden>Name family replaces every digit run with <code>#</code>, so it can merge
       different model sizes and versions, not only seeds. Check the member names before reading a family's numbers.</div>
@@ -156,11 +162,13 @@
   </main>
 
   <main class="js-wrap" id="js-jobview" hidden></main>
+  <main class="js-wrap" id="js-compareview" hidden></main>
 
-  <script src="jobstats-core.js?v=m8-gpu"></script>
-  <script src="jobstats-charts.js?v=m8-gpu"></script>
-  <script src="jobstats-scatter.js?v=m8-gpu"></script>
-  <script src="jobstats.js?v=m8-gpu"></script>
+  <script src="jobstats-core.js?v=m9-cmp"></script>
+  <script src="jobstats-charts.js?v=m9-cmp"></script>
+  <script src="jobstats-scatter.js?v=m9-cmp"></script>
+  <script src="jobstats-compare.js?v=m9-cmp"></script>
+  <script src="jobstats.js?v=m9-cmp"></script>
   <script src="build-stamp.js?v=build-1"></script>
 </body>
 </html>

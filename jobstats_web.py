@@ -44,6 +44,7 @@ CACHE_TTL_S = 60
 CACHE_ENTRIES = 8
 CACHE_BYTES = 64 * 1024 ** 2
 DETAIL_ENTRIES = 64
+COMPARE_MAX = 4                   # jobs per comparison; COMPARE_MAX in static/jobstats-core.js
 TS_ENTRIES = 16                   # finished jobs' time-series bodies, stored as JSON bytes
 TS_CACHE_BYTES = 48 * 1024 ** 2   # all of them; one body over a quarter of this is not cached
 SUMMARY_STATES = ("ok", "short", "none", "invalid", "other", "missing")
@@ -76,7 +77,8 @@ _sacct_slot = threading.Semaphore(1)     # admission: one sacct at a time, share
 _cache_lock = threading.Lock()           # guards the dicts below; never held during I/O
 _explorer_cache = OrderedDict()          # (q_from_s, q_to_s) -> (ts, size, rows, unparsed)
 _detail_cache = OrderedDict()            # key -> (ts, body)
-_ts_cache = OrderedDict()                # (jobid, submit, step_s, agg, requested) -> JSON bytes, finished jobs only
+_ts_cache = OrderedDict()                # finished jobs only, JSON bytes: (jobid, submit, step_s, agg, requested) ->
+                                         # job page body; ("compare", jobid, submit, step_s, agg) -> SM points
 
 
 class SourceError(Exception):
@@ -588,7 +590,12 @@ def api_jobstats_jobs():
         "truncated": len(selected) > MAX_ROWS,
         "total": len(selected),
         "gpu_only": gpu_only,
+        "timeseries": bool(config.PROMETHEUS_URL),
     }))
+
+
+def _valid_submit(submit):
+    return submit is not None and 86400 < submit <= time.time() + 86400
 
 
 def _job_args(jobid):
@@ -596,32 +603,48 @@ def _job_args(jobid):
     if not JOBID_RE.fullmatch(jobid):
         return None, _error("bad job id", 400)
     submit = _int_arg("submit")
-    if submit is None or not 86400 < submit <= time.time() + 86400:
+    if not _valid_submit(submit):
         return None, _error("submit (epoch s) is required", 400)
     return submit, None
 
 
-def job_detail(jobid, submit):
-    """{"job": row, "nodes": ...} for one (jobid, submit), through the 60 s detail cache; None if absent."""
-    key = f"{jobid}@{submit}"
+def job_details(pairs):
+    """{(jobid, submit): {"job": row, "nodes": ...} or None if absent}, through the 60 s detail cache.
+    One sacct call covers every job that is not cached."""
     now = time.time()
+    out = {}
     with _cache_lock:
-        hit = _detail_cache.get(key)
-        if hit and now - hit[0] < CACHE_TTL_S:
+        for jobid, submit in pairs:
+            key = f"{jobid}@{submit}"
+            hit = _detail_cache.get(key)
+            if hit and now - hit[0] < CACHE_TTL_S:
+                _detail_cache.move_to_end(key)
+                out[jobid, submit] = hit[1]
+    todo = [p for p in pairs if p not in out]
+    if not todo:
+        return out
+    records, _ = parse_sacct(sacct(["-j", ",".join(j for j, _ in todo),
+                                    "-S", _iso_utc(min(s for _, s in todo) - 86400), "-E", "now"]))
+    for jobid, submit in todo:
+        match = [r for r in records if r["jobid"] == jobid and r["submit"] == submit]
+        if not match:
+            out[jobid, submit] = None
+            continue
+        row, payload = build_row(match[0], now)
+        body = {"job": row, "nodes": node_details(payload) if payload else {}}
+        out[jobid, submit] = body
+        with _cache_lock:
+            key = f"{jobid}@{submit}"
+            _detail_cache[key] = (now, body)
             _detail_cache.move_to_end(key)
-            return hit[1]
-    records, _ = parse_sacct(sacct(["-j", jobid, "-S", _iso_utc(submit - 86400), "-E", "now"]))
-    match = [r for r in records if r["jobid"] == jobid and r["submit"] == submit]
-    if not match:
-        return None
-    row, payload = build_row(match[0], now)
-    body = {"job": row, "nodes": node_details(payload) if payload else {}}
-    with _cache_lock:
-        _detail_cache[key] = (now, body)
-        _detail_cache.move_to_end(key)
-        while len(_detail_cache) > DETAIL_ENTRIES:
-            _detail_cache.popitem(last=False)
-    return body
+            while len(_detail_cache) > DETAIL_ENTRIES:
+                _detail_cache.popitem(last=False)
+    return out
+
+
+def job_detail(jobid, submit):
+    """The job_details entry for one job; None if absent."""
+    return job_details([(jobid, submit)])[jobid, submit]
 
 
 @bp.route("/api/jobstats/job/<jobid>")
@@ -636,6 +659,30 @@ def api_jobstats_job(jobid):
     return jsonify(_envelope(dict(body, timeseries=bool(config.PROMETHEUS_URL))))
 
 
+def _ts_args():
+    """((requested step or None for auto, agg), None) from the query string, else (None, error response)."""
+    step_arg, agg = request.args.get("step", ""), request.args.get("agg", "")
+    if step_arg == "auto":
+        requested = None
+    elif step_arg.isdigit() and int(step_arg) in jobstats_prom.STEPS:
+        requested = int(step_arg)
+    else:
+        return None, _error("step must be 30, 60, 120, 300 or auto", 400)
+    if agg not in jobstats_prom.AGGS:
+        return None, _error("agg must be avg or max", 400)
+    return (requested, agg), None
+
+
+def _ts_cache_put(key, raw):
+    if len(raw) > TS_CACHE_BYTES // 4:
+        return
+    with _cache_lock:
+        _ts_cache[key] = raw
+        _ts_cache.move_to_end(key)
+        while len(_ts_cache) > TS_ENTRIES or sum(len(v) for v in _ts_cache.values()) > TS_CACHE_BYTES:
+            _ts_cache.popitem(last=False)
+
+
 @bp.route("/api/jobstats/job/<jobid>/timeseries")
 @_contained
 def api_jobstats_timeseries(jobid):
@@ -643,15 +690,10 @@ def api_jobstats_timeseries(jobid):
     submit, err = _job_args(jobid)
     if err:
         return err
-    step_arg, agg = request.args.get("step", ""), request.args.get("agg", "")
-    if step_arg == "auto":
-        requested = None
-    elif step_arg.isdigit() and int(step_arg) in jobstats_prom.STEPS:
-        requested = int(step_arg)
-    else:
-        return _error("step must be 30, 60, 120, 300 or auto", 400)
-    if agg not in jobstats_prom.AGGS:
-        return _error("agg must be avg or max", 400)
+    parsed, err = _ts_args()
+    if err:
+        return err
+    requested, agg = parsed
     if not config.PROMETHEUS_URL:
         return _error("time series are not configured on this dashboard", 404)
     detail = job_detail(jobid, submit)
@@ -683,10 +725,84 @@ def api_jobstats_timeseries(jobid):
                 max_points=jobstats_prom.point_limit(row["alloc_gpus"]))
     raw = json.dumps(_envelope(body, source="prometheus"), separators=(",", ":")).encode()
     del body
-    if finished and len(raw) <= TS_CACHE_BYTES // 4:
-        with _cache_lock:
-            _ts_cache[key] = raw
-            _ts_cache.move_to_end(key)
-            while len(_ts_cache) > TS_ENTRIES or sum(len(v) for v in _ts_cache.values()) > TS_CACHE_BYTES:
-                _ts_cache.popitem(last=False)
+    if finished:
+        _ts_cache_put(key, raw)
     return current_app.response_class(raw, mimetype="application/json")
+
+
+def _compare_pairs(arg):
+    """[(jobid, submit)] from "<jobid>@<submit>,...", or None unless it names 2 to COMPARE_MAX distinct jobs."""
+    pairs = []
+    for item in arg.split(","):
+        jobid, _, submit = item.partition("@")
+        if not JOBID_RE.fullmatch(jobid) or not re.fullmatch(r"[0-9]{1,12}", submit) or not _valid_submit(int(submit)):
+            return None
+        pairs.append((jobid, int(submit)))
+    return pairs if 2 <= len(pairs) <= COMPARE_MAX and len(set(pairs)) == len(pairs) else None
+
+
+@bp.route("/api/jobstats/compare")
+@_contained
+def api_jobstats_compare():
+    """SM activity of 2 to 4 jobs at one shared step. Only the Compare and Draw buttons call this."""
+    pairs = _compare_pairs(request.args.get("jobs", ""))
+    if pairs is None:
+        return _error(f"jobs must be 2 to {COMPARE_MAX} different <jobid>@<submit> pairs", 400)
+    parsed, err = _ts_args()
+    if err:
+        return err
+    requested, agg = parsed
+    if not config.PROMETHEUS_URL:
+        return _error("time series are not configured on this dashboard", 404)
+    details = job_details(pairs)
+    now = int(time.time())
+    jobs = []
+    for jobid, submit in pairs:
+        row = (details[jobid, submit] or {}).get("job")
+        job = {"jobid": jobid, "submit": submit, "row": row, "running": False, "span_s": 0,
+               "gpus_expected": 0, "gpus_seen": 0, "points": [], "error": None}
+        if row is None:
+            job["error"] = "job not found"
+        elif row["not_started"] or not row["start"]:
+            job["error"] = "job has not started"
+        elif not row["alloc_gpus"]:
+            job["error"] = "no GPU allocated"
+        else:
+            start, running = int(row["start"]), row["end"] is None
+            end = max(start, now if running else int(row["end"]))
+            job.update(running=running, span_s=end - start, gpus_expected=row["alloc_gpus"])
+        jobs.append(job)
+    drawn = [j for j in jobs if not j["error"]]
+    span = max((j["span_s"] for j in drawn), default=0)
+    gpus = max((j["gpus_expected"] for j in drawn), default=0)
+    step_s, coarsened = jobstats_prom.choose_step(span, requested, gpus=gpus)
+    if requested is None or step_s == jobstats_prom.SCRAPE_S:
+        agg = "avg"     # as on the job page
+
+    todo = []
+    for j in drawn:
+        key = ("compare", j["jobid"], j["submit"], step_s, agg)
+        with _cache_lock:
+            hit = None if j["running"] else _ts_cache.get(key)
+            if hit is not None:
+                _ts_cache.move_to_end(key)
+        if hit is not None:
+            j.update(json.loads(hit))
+        else:
+            todo.append((key, j))
+    if todo:
+        ranges = [(j["row"]["jobid_raw"], int(j["row"]["start"]), int(j["row"]["start"]) + j["span_s"])
+                  for _, j in todo]
+        try:
+            series = jobstats_prom.fetch_compare_series(config.PROMETHEUS_URL, ranges, step_s, agg,
+                                                        selector=config.PROMETHEUS_SELECTOR)
+        except jobstats_prom.PromError as e:
+            return _error(e.message, 503, retry_after=2 if e.busy else None)
+        for (key, j), body in zip(todo, series):
+            j.update(body)
+            if not j["running"]:
+                _ts_cache_put(key, json.dumps(body, separators=(",", ":")).encode())
+    return _json_response(_envelope({
+        "step_s": step_s, "requested_step": requested, "coarsened": coarsened, "agg": agg, "span_s": span,
+        "max_points": jobstats_prom.point_limit(gpus), "jobs": jobs,
+    }, source="prometheus"))

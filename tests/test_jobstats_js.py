@@ -534,7 +534,7 @@ class JsTimeseriesTests(unittest.TestCase):
 
     def test_page_loads_charts_script_with_new_version(self):
         html = (STATIC / "jobstats.html").read_text()
-        self.assertIn('src="jobstats-charts.js?v=m8-gpu"', html)
+        self.assertIn('src="jobstats-charts.js?v=m9-cmp"', html)
         self.assertNotIn("m4-3-user", html)
         self.assertLess(html.index("jobstats-core.js"), html.index("jobstats-charts.js"))
         self.assertLess(html.index("jobstats-charts.js"), html.index('src="jobstats.js'))
@@ -1035,9 +1035,9 @@ class JsPageWiringTests(unittest.TestCase):
     def test_asset_versions_bumped(self):
         import re
         refs = re.findall(r'(?:src|href)="(jobstats[\w-]*\.(?:js|css)[^"]*)"', self.html)
-        self.assertEqual(len(refs), 5, refs)
+        self.assertEqual(len(refs), 6, refs)
         for ref in refs:
-            self.assertTrue(ref.endswith("?v=m8-gpu"), ref)
+            self.assertTrue(ref.endswith("?v=m9-cmp"), ref)
 
     def test_url_keys(self):
         self.assertIn('["jobs", "groups", "scatter"]', self.js)
@@ -1246,3 +1246,221 @@ class JsScatterReviewFixTests(unittest.TestCase):
         self.assertEqual(out["before"], 300)
         self.assertEqual(out["added"], 1)      # only the highlight ring
         self.assertEqual(out["put"], 1)
+
+
+def cmp_job(jobid, points, span=600, gpus=2, seen=None, **kw):
+    j = {"jobid": jobid, "submit": 1793000000, "running": False, "span_s": span, "gpus_expected": gpus,
+         "gpus_seen": gpus if seen is None else seen, "points": points, "error": None,
+         "row": {"key": jobid + "@1793000000", "jobid": jobid, "submit": 1793000000, "user": "alice", "name": "n" + jobid,
+                 "state": "COMPLETED", "alloc_gpus": gpus, "elapsed_s": span, "gpu_pct": 50, "sm": 40}}
+    j.update(kw)
+    return j
+
+
+def cmp_body(jobs, step=60, agg="avg", requested=None):
+    return {"step_s": step, "requested_step": requested, "coarsened": False, "agg": agg, "max_points": 5000,
+            "span_s": max(j["span_s"] for j in jobs), "jobs": jobs}
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class JsCompareCoreTests(unittest.TestCase):
+    def test_limit_matches_server(self):
+        self.assertEqual(run_js("return core.COMPARE_MAX;", {}), jw.COMPARE_MAX)
+
+    def test_block_and_toggle(self):
+        rows = [{"key": f"{i}@9", "jobid": str(i), "submit": 9, "name": f"j{i}", "alloc_gpus": 1, "not_started": False}
+                for i in range(5)]
+        rows += [dict(rows[0], key="c@9", alloc_gpus=0), dict(rows[0], key="p@9", not_started=True)]
+        out = run_js("let p = []; const n = []; for (const r of data) { p = core.compareToggle(p, r); n.push(p.length); }"
+                     "const off = core.compareToggle(p, data[1]).map(x => x.key);"
+                     "return [n, p[0], off, data.map(core.compareBlock)];", rows)
+        self.assertEqual(out[0], [1, 2, 3, 4, 4, 4, 4])
+        self.assertEqual(out[1], {"key": "0@9", "jobid": "0", "submit": 9, "name": "j0"})
+        self.assertEqual(out[2], ["0@9", "2@9", "3@9"])
+        self.assertEqual(out[3][:5], [None] * 5)
+        self.assertEqual(out[3][5:], ["No GPU allocated", "The job never started"])
+
+    def test_url_round_trip_and_bad_urls(self):
+        out = run_js("return data.map(core.parseCompare).concat("
+                     "core.compareSearch([{jobid: '7_1', submit: 5}, {jobid: '8', submit: 6}], '60', 'max'));",
+                     ["?view=jobs", "?compare=7_1@5,8@6&step=60&agg=max", "?compare=7_1%405%2C8%406&step=9&agg=x",
+                      "?compare=1@5", "?compare=1@5,1@5", "?compare=1@5,2", "?compare=1@5,2@5,3@5,4@5,5@5"])
+        self.assertIsNone(out[0])
+        jobs = [{"jobid": "7_1", "submit": 5}, {"jobid": "8", "submit": 6}]
+        self.assertEqual(out[1], {"jobs": jobs, "step": "60", "agg": "max"})
+        self.assertEqual(out[2], {"jobs": jobs, "step": "auto", "agg": "avg"})
+        for bad in out[3:7]:
+            self.assertIn("2 to 4", bad["error"])
+        self.assertEqual(out[7], "?compare=7_1@5,8@6&step=60&agg=max")
+
+    def test_segments_break_at_gaps(self):
+        pts = [[0, 1, 1, 1, 1], [60, 1, 1, 1, 1], [210, 1, 1, 1, 1], [361, 1, 1, 1, 1]]
+        out = run_js("return core.compareSegments(data, 60).map(s => s.map(p => p[0]));", pts)
+        self.assertEqual(out, [[0, 60, 210], [361]])        # 150 s is 2.5 steps, still joined; 151 s is not
+        self.assertEqual(run_js("return core.compareSegments([], 60);", {}), [])
+
+    def test_missing_gpu_spans(self):
+        def pts(counts):
+            return [[60 * (i + 1), 1, 1, 1, n] for i, n in enumerate(counts)]
+        out = run_js("return data.map(p => core.compareMissing(p, 2, 60));",
+                     [pts([2, 2, 2]), pts([1, 2, 1, 1, 2, 1]), pts([1, 1])])
+        self.assertEqual(out, [[], [[120, 240]], [[0, 120]]])  # uneven first and last points are exempt
+
+    def test_readout(self):
+        pts = [[60, 41.24, 12, 63.5, 8], [120, 40, 40, 40, 7], [600, 1, 1, 1, 8]]
+        jobs = [cmp_job("1", pts, gpus=8), cmp_job("2", pts[:2], gpus=8, running=True),
+                cmp_job("3", [[60, 5, 5, 5, 1]], gpus=1)]
+        out = run_js("const ax = core.tsTimeAxis(900); const r = (j, t) => core.compareReadout(j, t, 60, ax);"
+                     "return [r(data[0], 62), r(data[0], 130), r(data[0], 300), r(data[0], 700), r(data[1], 700), r(data[2], 60)];",
+                     jobs)
+        self.assertEqual(out, ["1.00 min: mean 41.2 %, GPUs 12.0 % to 63.5 %, 8 of 8 reporting",
+                               "2.00 min: mean 40.0 %, GPUs 40.0 % to 40.0 %, 7 of 8 reporting",
+                               "5.00 min: no samples", "11.67 min: ended",
+                               "11.67 min: no data yet (running)", "1.00 min: 5.0 %"])
+
+    def test_notes(self):
+        full = [[60 * i, 1, 1, 1, 2] for i in range(1, 31)]
+        hole = [p[:4] + [1 if p[0] == 600 else 2] for p in full]
+        out = run_js("return data.map(d => core.compareNotes(d[0], d[1]));",
+                     [[cmp_job("1", full), 60], [cmp_job("1", hole, running=True), 60],
+                      [cmp_job("1", full[:3]), 300], [cmp_job("1", full[:3]), 30], [cmp_job("1", full, seen=1), 60]])
+        self.assertEqual(out[0], [])
+        self.assertEqual(out[1], ["running", "some GPUs missing for part of the run"])
+        self.assertEqual(out[2], ["only 3 points at this step; pick a finer resolution or open the job page"])
+        self.assertEqual(out[3], ["only 3 points"])
+        self.assertEqual(out[4], ["1 of 2 GPUs reported"])
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class JsCompareChartTests(unittest.TestCase):
+    def render(self, body, js):
+        script = (STUB_DOM + "global.requestAnimationFrame = f => { f(); return 1; }; global.cancelAnimationFrame = () => {};"
+                  "self.JobstatsCore = core; require(%s);"
+                  "const all = (e, t) => (e.tag === t ? [e] : []).concat(...(e.children || []).map(k => all(k, t)));"
+                  "const txt = e => (typeof e === 'string' ? e : (e.textContent || '') + (e.children || []).map(txt).join(' '));"
+                  "const cls = (e, c) => (e.classList && (e.classList.set.has(c) || (e.attrs.class || '').split(' ').includes(c)) ? [e] : []).concat(...(e.children || []).map(k => cls(k, c)));"
+                  "const box = mk('div'); box.clientWidth = 800; const h = self.JobstatsCompare.render(box, data);"
+                  "const cards = box.children; %s") % (json.dumps(str(STATIC / "jobstats-compare.js")), js)
+        return run_js(script, body)
+
+    BODY = cmp_body([cmp_job("1", [[60, 50, 20, 80, 2], [120, 50, 20, 80, 1], [600, 0, 0, 0, 2]]),
+                     cmp_job("2", [[60, 100, 100, 100, 1], [300, 100, 100, 100, 1]], span=300, gpus=1),
+                     cmp_job("3", [], seen=0), cmp_job("4", [], error="job not found", row=None)])
+
+    def test_shared_axes_bands_and_empty_jobs(self):
+        out = self.render(self.BODY,
+                          "return {n: cards.length, lines: cards.map(c => cls(c, 'js-cmp-line').map(p => p.attrs.d)),"
+                          "bands: cards.map(c => cls(c, 'js-cmp-band').length), miss: cards.map(c => cls(c, 'js-cmp-miss').length),"
+                          "text: cards.map(txt)};")
+        self.assertEqual(out["n"], 4)
+        self.assertEqual(out["lines"][0][0].count("M"), 2)              # the 480 s gap breaks the line
+        self.assertEqual(out["bands"], [2, 0, 0, 0])                    # one per segment; none for one GPU
+        self.assertEqual(out["miss"], [1, 0, 0, 0])
+        x = [float(d.split("M")[1].split(" ")[0]) for d in (out["lines"][0][0], out["lines"][1][0])]
+        self.assertEqual(x[0], x[1])                                    # 60 s sits at the same x in both
+        self.assertIn("No SM data for this job", out["text"][2])
+        self.assertIn("job not found", out["text"][3])
+        self.assertNotIn("No SM data", out["text"][3])
+
+    def test_hover_moves_every_crosshair(self):
+        out = self.render(self.BODY,
+                          "const s = all(cards[0], 'svg')[0]; s.getBoundingClientRect = () => ({left: 0, top: 0, width: 800, height: 100});"
+                          "s.listeners.pointermove.forEach(f => f({clientX: 700, clientY: 5}));"
+                          "const read = cards.map(c => cls(c, 'js-cmp-read').map(txt));"
+                          "const vis = cards.map(c => cls(c, 'js-ts-cross').map(l => [l.attrs.visibility, l.attrs.x1]));"
+                          "s.listeners.pointerleave.forEach(f => f({}));"
+                          "return [read, vis, cards.map(c => cls(c, 'js-ts-cross').map(l => l.attrs.visibility))];")
+        read, vis, after = out
+        self.assertIn("ended", read[1][0])
+        self.assertEqual(vis[0], vis[1])
+        self.assertEqual(vis[0][0][0], "visible")
+        self.assertEqual(after[:2], [["hidden"], ["hidden"]])
+
+    def test_isolated_points_are_dots(self):
+        # BODY job 1: 60 and 120 s join, 600 s stands alone; job 2: 60 and 300 s both stand alone
+        out = self.render(self.BODY, "return cards.map(c => cls(c, 'js-cmp-dot').length);")
+        self.assertEqual(out, [1, 2, 0, 0])
+
+    def test_peak_is_named(self):
+        text = self.render(dict(self.BODY, agg="max"), "return txt(cards[0]);")
+        self.assertIn("mean of per-GPU peaks", text)
+
+
+CMP_PAGE = (
+    "const tick = (key, on) => docListeners.change.forEach(f => f({target: {checked: on, dataset: {pick: key},"
+    " matches: (s) => s === 'input[data-pick]'}}));"
+    "const press = (e) => e.listeners.click.forEach(f => f({preventDefault() {}, target: {closest: () => null}}));"
+    "const find = (e, t) => (typeof e === 'string' ? [] : (e.tag === t ? [e] : []).concat(...e.children.map(k => find(k, t))));"
+    "const drawn = []; global.JobstatsCompare = {render(c, b) { drawn.push(b.jobs.length); return {redraw() {}}; }};"
+    "const cmpUrls = () => fetches.map(f => f.url).filter(u => u.includes('/compare?'));"
+    "const list = () => payload(false, {timeseries: true});"
+)
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class JsComparePageTests(unittest.TestCase):
+    """Ticks, the Compare button, routing and Back, on the whole page under Node."""
+
+    def keys(self):
+        return [r["key"] for r in explorer_rows() if r["alloc_gpus"] > 0 and not r["not_started"]][:2]
+
+    def run_cmp(self, body, search=""):
+        a, b = self.keys()
+        resp = cmp_body([cmp_job(k.split("@")[0], [[60, 1, 1, 1, 2]]) for k in (a, b)])
+        return run_page(CMP_PAGE + f"const A = {json.dumps(a)}, B = {json.dumps(b)}, RESP = {json.dumps(resp)};" + body, search)[0]
+
+    def test_only_the_button_fetches_and_back_keeps_ticks(self):
+        out = self.run_cmp(
+            "await respond(list()); const bar = $('#js-cmpbar'); const r = {hidden0: bar.hidden};"
+            "tick(A, true); r.one = [bar.hidden, $('#js-cmp-go').disabled]; tick(B, true); r.two = $('#js-cmp-go').disabled;"
+            "r.before = cmpUrls().length; press($('#js-cmp-go')); r.urls = cmpUrls(); r.search = location.search;"
+            "r.main = $('#js-main').hidden; await respond(RESP); r.drawn = drawn.slice();"
+            "const total = fetches.length; setUrl('/jobstats?job=1&submit=1793000000'); popstate();"
+            "setUrl('/jobstats' + r.search); popstate(); r.redrawn = drawn.slice(); r.urlsAfter = cmpUrls().length;"
+            "setUrl('/jobstats'); popstate(); r.chips = $('#js-cmp-chips').children.length; r.back = [$('#js-main').hidden, $('#js-compareview').hidden];"
+            "reset(); r.afterReset = $('#js-cmp-chips').children.length; press($('#js-cmp-clear')); r.cleared = bar.hidden; return r;")
+        a, b = self.keys()
+        self.assertTrue(out["hidden0"])
+        self.assertEqual((out["one"], out["two"], out["before"]), ([False, True], False, 0))
+        self.assertEqual(out["urls"], [f"api/jobstats/compare?jobs={a},{b}&step=auto&agg=avg"])
+        self.assertEqual(out["search"], f"?compare={a},{b}&step=auto&agg=avg")
+        self.assertTrue(out["main"])
+        self.assertEqual(out["drawn"], [2])
+        self.assertEqual(out["redrawn"], [2, 2], "Back to the comparison must redraw from memory")
+        self.assertEqual(out["urlsAfter"], 1)
+        self.assertEqual((out["chips"], out["back"], out["afterReset"], out["cleared"]), (2, [False, True], 2, True))
+
+    def test_opening_the_url_fetches_nothing_until_draw(self):
+        a, b = self.keys()
+        out = self.run_cmp(
+            "const n = fetches.length; const v = $('#js-compareview'); const t = text(v);"
+            "const go = find(v, 'button').find(x => text(x) === 'Draw'); press(go); return [n, t, cmpUrls()];",
+            f"?compare={a},{b}&step=300&agg=max")
+        self.assertEqual(out[0], 0)
+        self.assertIn(a.split("@")[0], out[1])
+        self.assertEqual(out[2], [f"api/jobstats/compare?jobs={a},{b}&step=300&agg=max"])
+
+    def test_late_response_is_dropped(self):
+        a, b = self.keys()
+        out = self.run_cmp(
+            "const go = find($('#js-compareview'), 'button').find(x => text(x) === 'Draw'); press(go);"
+            "const late = fetches[0]; setUrl('/jobstats'); popstate();"
+            "late.resolve({status: 200, ok: true, headers: {get: () => null}, json: async () => RESP}); await flush(); await flush();"
+            "return [drawn.length, location.search];", f"?compare={a},{b}")
+        self.assertEqual(out, [0, ""])
+
+    def test_bad_url_and_server_error_are_shown(self):
+        a, b = self.keys()
+        self.assertIn("2 to 4", self.run_cmp("return text($('#js-compareview'));", "?compare=1@5"))
+        out = self.run_cmp("const v = $('#js-compareview'); press(find(v, 'button').find(x => text(x) === 'Draw'));"
+                           "await respond({error: 'Prometheus unreachable'}, 503); return [text(v), drawn.length];",
+                           f"?compare={a},{b}")
+        self.assertIn("Prometheus unreachable", out[0])
+        self.assertEqual(out[1], 0)
+
+    def test_no_checkboxes_without_prometheus(self):
+        out = self.run_cmp("const boxes = () => find($('#js-jobs').tBodies[0], 'input').length;"
+                           "await respond(payload(false)); const off = boxes(); $('#js-reload').listeners.click.forEach(f => f({}));"
+                           "await respond(list()); return [off, boxes()];")
+        self.assertEqual(out[0], 0)
+        self.assertGreater(out[1], 1)

@@ -514,6 +514,98 @@
     return text + (body.agg === "max" ? ", peak per window" : ", average per window");
   }
 
+  /* ---------- compare (SM over time for a few jobs) ---------- */
+
+  const COMPARE_MAX = 4;        // jobstats_web.COMPARE_MAX
+  const COMPARE_FEW = 20;       // points under which a chart says it is sparse
+
+  // Why a job cannot be compared, or null.
+  function compareBlock(row) {
+    if (row.not_started) return "The job never started";
+    if (!(row.alloc_gpus > 0)) return "No GPU allocated";
+    return null;
+  }
+
+  // The ticked jobs after ticking or unticking row; unchanged when it is blocked or the list is full.
+  function compareToggle(picks, row) {
+    if (picks.some((p) => p.key === row.key)) return picks.filter((p) => p.key !== row.key);
+    if (picks.length >= COMPARE_MAX || compareBlock(row)) return picks;
+    return picks.concat({ key: row.key, jobid: row.jobid, submit: row.submit, name: row.name });
+  }
+
+  // {jobs, step, agg} from a page URL's query, {error} when its job list is unusable, null without one.
+  function parseCompare(search) {
+    const p = new URLSearchParams(search);
+    if (!p.has("compare")) return null;
+    const items = p.get("compare").split(",");
+    const ok = items.length >= 2 && items.length <= COMPARE_MAX && new Set(items).size === items.length &&
+      items.every((s) => /^\d{1,10}(_\d{1,10})?@\d{1,12}$/.test(s));
+    if (!ok) return { error: "This link must name 2 to " + COMPARE_MAX + " different jobs as jobid@submit." };
+    const step = p.get("step"), agg = p.get("agg");
+    return {
+      jobs: items.map((s) => ({ jobid: s.split("@")[0], submit: Number(s.split("@")[1]) })),
+      step: TS_STEPS.some(([v]) => v === step) ? step : "auto",
+      agg: agg === "max" ? "max" : "avg",
+    };
+  }
+
+  const compareList = (jobs) => jobs.map((j) => j.jobid + "@" + j.submit).join(",");
+  const compareSearch = (jobs, step, agg) => "?compare=" + compareList(jobs) + "&step=" + step + "&agg=" + agg;
+
+  // Runs of points with no gap over 2.5 steps, the rule the job page's lines use.
+  function compareSegments(points, stepS) {
+    const out = [];
+    for (let i = 0; i < points.length; i++) {
+      if (i === 0 || points[i][0] - points[i - 1][0] > stepS * 2.5) out.push([]);
+      out[out.length - 1].push(points[i]);
+    }
+    return out;
+  }
+
+  /* [from, to] stretches where fewer GPUs report than expected. A point covers the step before it. The
+     first and last points are exempt: nodes are scraped at different moments, so runs start and end unevenly. */
+  function compareMissing(points, expected, stepS) {
+    const edge = points.length > 2 ? 1 : 0;
+    const out = [];
+    for (let i = edge; i < points.length - edge; i++) {
+      if (points[i][4] >= expected) continue;
+      const from = Math.max(0, points[i][0] - stepS), to = points[i][0];
+      const last = out[out.length - 1];
+      if (last && from <= last[1]) last[1] = to; else out.push([from, to]);
+    }
+    return out;
+  }
+
+  // What the readout under a job's chart says at t seconds after its start. axis: tsTimeAxis.
+  function compareReadout(job, t, stepS, axis) {
+    const at = (s) => (s / axis.div).toFixed(2) + " " + axis.unit + ": ";
+    if (t > job.span_s) return at(t) + (job.running ? "no data yet (running)" : "ended");
+    const p = job.points[tsNearest(job.points, t)];
+    if (!p || Math.abs(p[0] - t) > stepS * 1.5) return at(t) + "no samples";
+    const pct = (v) => v.toFixed(1) + " %";
+    if (job.gpus_expected === 1) return at(p[0]) + pct(p[1]);
+    return at(p[0]) + "mean " + pct(p[1]) + ", GPUs " + pct(p[2]) + " to " + pct(p[3]) + ", " +
+      p[4] + " of " + job.gpus_expected + " reporting";
+  }
+
+  // Cautions shown above a job's chart.
+  function compareNotes(job, stepS) {
+    const out = [];
+    const n = job.points.length;
+    if (job.running) out.push("running");
+    if (!n) return out;
+    if (job.gpus_seen < job.gpus_expected) {
+      out.push(job.gpus_seen + " of " + job.gpus_expected + " GPUs reported");
+    } else if (compareMissing(job.points, job.gpus_expected, stepS).length) {
+      out.push("some GPUs missing for part of the run");
+    }
+    if (n < COMPARE_FEW) {
+      out.push("only " + n + " point" + (n === 1 ? "" : "s") +
+        (stepS > 30 ? " at this step; pick a finer resolution or open the job page" : ""));
+    }
+    return out;
+  }
+
   /* ---------- scatter (Explorer "Scatter" view) ---------- */
 
   // Same 8 colors as JobstatsCharts.COLORS; groups past the 8th share SCATTER_OTHER.
@@ -664,6 +756,8 @@
     percentile, spread, aggregate, groupKey, groupRows,
     gpuTable, nodeRows, lifecycle, NOTE_LIMITS, jobNotes, gpuColor, summaryLabel, fmtPct, fmtNum, fmtGB, fmtElapsed, fmtGpuHours,
     TS_STEPS, TS_ORDER, tsTicks, tsTimeAxis, tsNearest, tsGpuLabels, tsStepText,
+    COMPARE_MAX, compareBlock, compareToggle, parseCompare, compareList, compareSearch, compareSegments, compareMissing,
+    compareReadout, compareNotes,
     SCATTER_COLORS, SCATTER_OTHER, SCATTER_AXES, SCATTER_OCC_SM_MIN_SM, scatterAxis, scatterValue, scatterSplit, scatterColors, scatterRadius, scatterBucket, scatterMarks,
     scatterIndex, scatterHit,
   };
