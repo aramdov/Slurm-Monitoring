@@ -266,9 +266,11 @@
     $("#js-more").hidden = true;
   }
 
+  const BUSY_WAIT_MS = 90000;      // a first 90 day load takes about 25 s, and another one may be ahead of it
   let loadSeq = 0;
-  async function load(attempt) {
-    attempt = attempt || 0;
+  // fresh: ask sacct now, even if the server's rows are seconds old. retry: set by load() itself.
+  async function load(fresh, retry) {
+    retry = retry || { since: Date.now(), failed: 0, msg: "" };
     const seq = ++loadSeq;
     const sig = dataSig();
     if (st.dataFor !== sig) clearTables();
@@ -277,21 +279,33 @@
       setMsg("The range must be at most 90 days, with From before To.", true);
       return;
     }
-    setMsg("Loading jobs from sacct…");
+    setMsg(retry.msg || "Loading jobs from sacct…" +
+      (to - from > 30 * DAY_MS ? " The first load of a long range can take half a minute." : ""));
     let res, body = null;
     try {
-      res = await fetch(C.jobsQuery(from, to, st.gpus), { cache: "no-store" });
+      res = await fetch(C.jobsQuery(from, to, st.gpus) + (fresh ? "&fresh=1" : ""), { cache: "no-store" });
       body = await res.json().catch(() => null);
     } catch (e) {
       if (seq === loadSeq) setMsg("Could not reach the server: " + e.message, true);
       return;
     }
     if (seq !== loadSeq) return;
-    if (res.status === 503 && attempt < 3) {
-      const wait = Number(res.headers.get("Retry-After")) || 2;
-      setMsg("sacct is busy, retrying in " + wait + " s…");
-      setTimeout(() => { if (seq === loadSeq) load(attempt + 1); }, wait * 1000);
-      return;
+    if (res.status === 503) {
+      // Retry-After means busy: another request is using sacct. Without it, sacct itself failed.
+      const after = Number(res.headers.get("Retry-After")), wait = after || 2, waited = Date.now() - retry.since;
+      if (after && waited >= BUSY_WAIT_MS) {
+        setMsg("sacct is still busy after " + Math.round(waited / 1000) + " s. Press Reload to try again.", true);
+        return;
+      }
+      if (after || retry.failed < 3) {
+        const msg = after ? "Another request is using sacct. Waiting for it" +
+            (waited >= 1000 ? " (" + Math.round(waited / 1000) + " s so far)…" : "…")
+          : "sacct did not answer (" + ((body && body.error) || res.statusText) + "), retrying in " + wait + " s…";
+        setMsg(msg);
+        const next = { since: retry.since, failed: retry.failed + (after ? 0 : 1), msg };
+        setTimeout(() => { if (seq === loadSeq) load(fresh, next); }, wait * 1000);
+        return;
+      }
     }
     if (!res.ok || !body || !Array.isArray(body.jobs)) {
       setMsg("Request failed (" + res.status + "): " + ((body && body.error) || res.statusText), true);
@@ -303,7 +317,10 @@
     st.cache = null;
     setMsg(body.truncated ? "Showing the newest " + C.fmtNum(body.jobs.length) + " of " + C.fmtNum(body.total) +
       (body.gpu_only ? " GPU jobs in this range" : " jobs in this range") + ". Narrow the range to see the rest." : null, body.truncated);
-    $("#js-updated").textContent = "sacct at " + new Date(body.generated_at).toLocaleTimeString("en-GB", { hour12: false });
+    const at = body.sacct_at || body.generated_at, min = Math.floor((body.generated_at - at) / 60000);
+    $("#js-updated").textContent = "sacct at " + new Date(at).toLocaleTimeString("en-GB", { hour12: false }) +
+      (body.stale ? " (" + (min < 1 ? "under 1" : min) + " min old, could not refresh)" : "");
+    $("#js-updated").className = "last-updated" + (body.stale ? " js-ts-status bad" : "");
     if (!$("#js-main").hidden) render();
   }
 
@@ -1035,7 +1052,7 @@
   /* Identity of the data in hand: the range, and whether the server sent GPU rows only. */
   function dataSig() { return rangeSig() + (C.GPU_ONLY_FILTERS.includes(st.gpus) ? "|gpu" : ""); }
 
-  function reload() { st.limit = PAGE; st.glimit = GPAGE; writeUrl(); syncControls(); load(); }
+  function reload(fresh) { st.limit = PAGE; st.glimit = GPAGE; writeUrl(); syncControls(); load(fresh); }
 
   function bindSeg(sel, fn) {
     $(sel).addEventListener("click", (e) => {
@@ -1071,7 +1088,7 @@
     st.range = "custom"; st.showCustom = false;
     reload();
   });
-  $("#js-reload").addEventListener("click", reload);
+  $("#js-reload").addEventListener("click", () => reload(true));
   $("#js-reset").addEventListener("click", () => {
     const reRange = st.range !== DEF.range, before = dataSig();
     Object.assign(st, DEF, { open: new Set(), showCustom: false });

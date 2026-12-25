@@ -12,7 +12,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from test_jobstats_web import encode, fixture_line, row_from, sacct_line, FIXTURES  # noqa: F401
+from test_jobstats_web import encode, fixture_line, row_from, sacct_line, FAMILY_KEYS, FIXTURES  # noqa: F401
 
 import jobstats_web as jw
 
@@ -77,26 +77,38 @@ def gpu_payload(rng, gpus):
 def random_rows(seed=7, n=120):
     rng = random.Random(seed)
     names = ["train-7b-s1", "train-7b-s2", "train-13b-s1", "eval", "genmol_v2", "genmol_v10",
-             "train\u0661\u0662", "train\u0663"]   # Arabic-Indic digits: Python's \\d matches them
+             "train\u0661\u0662", "train\u0663",   # Arabic-Indic digits: Python's \\d matches them
+             "eval_4c07d19a2be35f68", "eval_91c4e7a", "x_91c4e7a_y"]
+    more = random.Random(seed + 1)
     rows = []
     for i in range(n):
         gpus = rng.choice([0, 1, 1, 2, 8])
         elapsed = rng.randint(1, 40000)
         kind = rng.random()
         if kind < 0.55:
-            comment = encode(gpu_payload(rng, gpus)) if gpus else encode(FIXTURES["cpuonly"]["payload"])
+            payload = gpu_payload(rng, gpus) if gpus else FIXTURES["cpuonly"]["payload"]
+            if gpus and more.random() < 0.3:   # hardly any tensor work
+                payload["nodes"]["b200-8d"]["any_tensor_util_percent_avg"] = {"0": more.uniform(0, 0.03)}
+            comment = encode(payload)
         elif kind < 0.65:
             comment = "JS1:Short"
         elif kind < 0.7:
             comment = "JS1:None"
         else:
             comment = ""
+        if more.random() < 0.2:
+            elapsed = more.randint(0, 70)
         array = rng.random() < 0.4
         raw = str(5000 + i)
         jobid = "%d_%d" % (4000 + i % 5, i) if array else raw
         kw = dict(jobid=jobid, jobid_raw=raw, name=rng.choice(names), elapsed=str(elapsed),
                   tres="cpu=8" + (",gres/gpu=%d" % gpus if gpus else ""), comment=comment,
-                  submit=str(1793000000 + i), start=str(1793000100 + i), end=str(1793000100 + i + elapsed))
+                  submit=str(1793000000 + i), start=str(1793000100 + i), end=str(1793000100 + i + elapsed),
+                  user=more.choice(["alice", "bob"]),
+                  state=more.choice(["COMPLETED", "COMPLETED", "FAILED", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL",
+                                     "TIMEOUT", "CANCELLED by 1001"]))
+        if not comment and more.random() < 0.3:
+            kw.update(state="RUNNING", end="Unknown")
         if rng.random() < 0.05:   # never started
             kw.update(state="CANCELLED by 1001", start="Unknown", elapsed="0", nodes="None assigned")
         rows.append(row_from(sacct_line(**kw), NOW_S)[0])
@@ -124,20 +136,48 @@ class JsAggregateParityTests(unittest.TestCase):
         rows = random_rows()
         self.assertGreater(sum(r["summary_state"] == "ok" for r in rows), 40)
         for mode in ("name", "array", "family"):
-            groups = {}
-            for r in rows:
-                if not r["not_started"]:
-                    groups.setdefault(jw.group_key(r, mode), []).append(r)
-            expected = {k: jw.aggregate(v) for k, v in groups.items()}
-            got = run_js("return core.groupRows(data, %s).map(g => [g.key, g.agg]);" % json.dumps(mode), rows)
-            got = dict((k, v) for k, v in got)
-            self.assertEqual(sorted(got), sorted(expected), mode)
-            for k in expected:
-                assert_close(self, got[k], expected[k], "%s[%s]" % (mode, k))
+            for per_user in (False, True):
+                groups = {}
+                for r in rows:
+                    if not r["not_started"]:
+                        groups.setdefault(jw.group_key(r, mode, per_user), []).append(r)
+                expected = {k: jw.aggregate(v) for k, v in groups.items()}
+                got = run_js("return core.groupRows(data, %s, %s).map(g => [g.key, g.agg]);" %
+                             (json.dumps(mode), json.dumps(per_user)), rows)
+                self.assertEqual(len(got), len(expected), mode)
+                got = dict((k, v) for k, v in got)
+                self.assertEqual(sorted(got), sorted(expected), mode)
+                for k in expected:
+                    assert_close(self, got[k], expected[k], "%s[%s]" % (mode, k))
 
     def test_whole_set_aggregate_matches_python(self):
         rows = random_rows(seed=11)
-        assert_close(self, run_js("return core.aggregate(data);", rows), jw.aggregate(rows))
+        expected = jw.aggregate(rows)
+        for key in ("low_tc_gpu_hours", "inactive_gpu_hours", "over_req_jobs", "over_req_gpu_hours", "short_jobs",
+                    "failed_jobs", "failed_gpu_hours"):
+            self.assertGreater(expected[key], 0, key)      # the random rows exercise every waste figure
+        assert_close(self, run_js("return core.aggregate(data);", rows), expected)
+
+    def test_aggregate_edges_match_python(self):
+        rows = random_rows(seed=11)
+        ok = next(r for r in rows if r["summary_state"] == "ok" and r["alloc_gpus"] == 8 and r["gpu_pct"] is not None)
+        cases = [[]]
+        for kw in ({"gpu_pct": 130.0}, {"gpu_pct": -5.0}, {"gpu_pct": None}, {"field_gpus": None}, {"tc": None},
+                   {"tc": 2}, {"low_duty_gpus": None}, {"low_duty_gpus": 8}, {"low_duty_gpus": 7}, {"summary_gpus": 1}):
+            cases.append([dict(ok, **kw)])
+        got = run_js("return data.map(core.aggregate);", cases)
+        for rows_in, out in zip(cases, got):
+            assert_close(self, out, jw.aggregate(rows_in))
+
+    def test_constants_match_python(self):
+        got = run_js("return [core.LOW_TC_PCT, core.LOW_DUTY_PCT, core.SHORT_JOB_S, core.FAILED_STATES,"
+                     " core.GROUP_SEP, core.NOTE_LIMITS.low_gpu_pct];", None)
+        self.assertEqual(got, [jw.LOW_TC_PCT, jw.LOW_DUTY_PCT, jw.SHORT_JOB_S, list(jw.FAILED_STATES),
+                               "\x1f", jw.LOW_DUTY_PCT])
+
+    def test_family_key(self):
+        got = run_js("return data.map(core.familyKey);", list(FAMILY_KEYS))
+        self.assertEqual(dict(zip(FAMILY_KEYS, got)), FAMILY_KEYS)
 
     def test_group_order_and_members(self):
         rows = random_rows()
@@ -145,7 +185,71 @@ class JsAggregateParityTests(unittest.TestCase):
         hours = [h for _, h, _ in got]
         self.assertEqual(hours, sorted(hours, reverse=True))
         fam = dict((k, n) for k, _, n in got)
-        self.assertEqual(sorted(n for n, _ in fam["genmol_v#"]), ["genmol_v10", "genmol_v2"])
+        self.assertEqual(sorted(n for n, _ in fam["genmol_v"]), ["genmol_v10", "genmol_v2"])
+
+    def test_group_arguments_are_optional(self):
+        rows = random_rows()
+        same = run_js("return ['name', 'array', 'family'].map(m => ["
+                      "core.groupRows(data, m), core.groupRows(data, m, false)]);", rows)
+        for two, three in same:
+            self.assertEqual(two, three)
+            self.assertTrue(all(g["share"] is None and g["user"] is None for g in two))
+        for mode, (two, _) in zip(("name", "array", "family"), same):
+            for g in two:
+                one_name = mode == "family" and len(g["names"]) == 1
+                self.assertEqual(g["label"], g["names"][0][0] if one_name else g["key"])
+
+    def test_label_of_a_one_name_family_is_the_name(self):
+        rows = [sc_row(str(i), name=n, user=u, state="COMPLETED", elapsed_s=3600, gpu_hours=h, array_job="77")
+                for i, (n, u, h) in enumerate([("ab-c8", "alice", 9), ("ab-c8", "bob", 8), ("run_1", "alice", 4),
+                                               ("run_2", "bob", 2), ("123", "bob", 1), ("", "bob", 0.5)])]
+        body = "return core.groupRows(data, %s, %s).map(g => [g.key, g.label]);"
+        self.assertEqual(run_js(body % ("'family'", "false"), rows),
+                         [["ab-c", "ab-c8"], ["run", "run"], ["(num)", "(num)"]])          # "123" and "" are two names
+        self.assertEqual(run_js(body % ("'family'", "true"), rows),
+                         [["alice\x1fab-c", "ab-c8"], ["bob\x1fab-c", "ab-c8"], ["alice\x1frun", "run_1"],
+                          ["bob\x1frun", "run_2"], ["bob\x1f(num)", "(num)"]])
+        self.assertEqual(run_js(body % ("'family'", "false"), rows[4:5]), [["(num)", "123"]])
+        self.assertEqual(run_js(body % ("'family'", "false"), rows[5:]), [["(num)", "(num)"]])   # no empty label
+        self.assertEqual(run_js(body % ("'array'", "false"), rows[:2]), [["77", "77"]])       # array view shows the id
+        legend = run_js("return [false, true].map(u => core.scatterColors(data, 'family', u)"
+                        ".legend.map(e => [e.key, e.label]));", rows[:4])
+        self.assertEqual(legend, [[["ab-c", "ab-c8"], ["run", "run"]],
+                                  [["alice\x1fab-c", "ab-c8"], ["bob\x1fab-c", "ab-c8"], ["alice\x1frun", "run_1"],
+                                   ["bob\x1frun", "run_2"]]])
+
+    def test_no_lookbehind_in_the_page_scripts(self):
+        # a browser without lookbehind rejects the whole file (Safari before 16.4)
+        for path in STATIC.glob("jobstats*.js"):
+            self.assertNotRegex(path.read_text(), r"\(\?<[=!]", path.name)
+
+    def test_groups_per_user(self):
+        rows = [sc_row(str(i), name=n, user=u, state="COMPLETED", elapsed_s=3600, gpu_hours=h)
+                for i, (n, u, h) in enumerate([("run_1", "bob", 1), ("run_2", "alice", 2), ("run_3", "alice", 5),
+                                               ("eval", "carol", 1), ("eval", "bob", 1)])]
+        pick = "g => [g.key, g.label, g.user, g.users, g.rows.length, g.share]"
+        got = run_js("return core.groupRows(data, 'family').map(%s);" % pick, rows)
+        self.assertEqual(got, [["run", "run", None, [["alice", 2], ["bob", 1]], 3, None],
+                               ["eval", "eval", None, [["bob", 1], ["carol", 1]], 2, None]])   # ties by name
+        got = run_js("return core.groupRows(data, 'family', true, core.totalGpuHours(data)).map(%s);" % pick, rows)
+        self.assertEqual(got, [["alice\x1frun", "run", "alice", [["alice", 2]], 2, 0.7],
+                               ["bob\x1feval", "eval", "bob", [["bob", 1]], 1, 0.1],
+                               ["bob\x1frun", "run_1", "bob", [["bob", 1]], 1, 0.1],
+                               ["carol\x1feval", "eval", "carol", [["carol", 1]], 1, 0.1]])
+
+    def test_share_needs_a_total(self):
+        rows = [sc_row("1", user="bob", state="COMPLETED", elapsed_s=3600, gpu_hours=3)]
+        got = run_js("return [6, 0, -1, null, NaN, Infinity, undefined]"
+                     ".map(t => core.groupRows(data, 'name', false, t)[0].share);", rows)
+        self.assertEqual(got, [0.5] + [None] * 6)
+
+    def test_total_gpu_hours(self):
+        rows = random_rows()
+        total, empty = run_js("return [core.totalGpuHours(data), core.totalGpuHours([])];", rows)
+        self.assertAlmostEqual(total, jw.aggregate(rows)["gpu_hours"])
+        self.assertEqual(empty, 0)
+        self.assertEqual(run_js("return core.totalGpuHours(data);",
+                                [sc_row("1", gpu_hours=2), sc_row("2", gpu_hours=9, not_started=True)]), 2)
 
     def test_spread_needs_three_values(self):
         got = run_js("return [core.spread([1, 2]), core.spread([3, 1, 2]), core.percentile([0, 10], 0.25)];", None)
@@ -616,8 +720,17 @@ class JsScatterTests(unittest.TestCase):
         rows = [sc_row("1", name="run-1"), sc_row("2", name="run-2")]
         self.assertEqual(len(self.colors(rows, "name")["legend"]), 2)
         fam = self.colors(rows, "family")["legend"]
-        self.assertEqual([e["key"] for e in fam], ["run-#"])
+        self.assertEqual([e["key"] for e in fam], ["run"])
         self.assertEqual(fam[0]["gpu_hours"], 2)
+
+    def test_colors_per_user(self):
+        rows = [sc_row("1", name="run-1", user="alice", gpu_hours=1), sc_row("2", name="run-2", user="bob", gpu_hours=3)]
+        body = ("const c = core.scatterColors(data, 'family', %s);"
+                "return [c.legend.map(e => [e.key, e.label, e.user, e.gpu_hours]), data.map(c.colorOf)];")
+        blue, amber = run_js("return core.SCATTER_COLORS.slice(0, 2);", None)
+        self.assertEqual(run_js(body % "true", rows), [[["bob\x1frun", "run-2", "bob", 3],
+                                                        ["alice\x1frun", "run-1", "alice", 1]], [amber, blue]])
+        self.assertEqual(run_js(body % "false", rows), [[["run", "run", None, 4]], [blue, blue]])
 
     def test_colors_empty_and_markup_names(self):
         out = self.colors([sc_row("1", name=""), sc_row("2", name="<b>&x", gpu_hours=2)])

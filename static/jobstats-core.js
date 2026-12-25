@@ -174,14 +174,64 @@
     return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
   }
 
+  // Ascending copy. A typed array sorts numbers without calling back, much faster on long lists.
+  function sortedNumbers(vals) {
+    return vals.length > 32 ? new Float64Array(vals).sort() : vals.slice().sort((a, b) => a - b);
+  }
+
   function spread(vals) {
     if (vals.length < 3) return null;
-    const s = vals.slice().sort((a, b) => a - b);
+    const s = sortedNumbers(vals);
     return { p10: percentile(s, 0.1), median: percentile(s, 0.5), p90: percentile(s, 0.9) };
   }
 
   const sum = (a, f) => a.reduce((t, r) => t + f(r), 0);
-  const fieldGpus = (r, key) => (r.field_gpus || {})[key] || 0;
+  const fieldGpus = (r, key) => (r.field_gpus ? r.field_gpus[key] || 0 : 0);
+
+  // The values of one field, rows without it left out.
+  function present(rows, key) {
+    const vals = [];
+    for (const r of rows) {
+      const v = r[key];
+      if (v != null) vals.push(v);
+    }
+    return vals;
+  }
+
+  // Limits of the waste figures. jobstats_web.py has the same values.
+  const LOW_TC_PCT = 2;         // mean tensor-core % under this counts as no tensor-core work
+  const LOW_DUTY_PCT = 20;      // jobstats' line for a GPU that was hardly busy
+  const SHORT_JOB_S = 60;       // the collector's own cut: under this it stores JS1:Short
+  const FAILED_STATES = ["FAILED", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL"];   // not TIMEOUT, not CANCELLED
+
+  // "CANCELLED by 1001" -> "CANCELLED"
+  function stateWord(r) {
+    const i = r.state.indexOf(" ");
+    return i < 0 ? r.state : r.state.slice(0, i);
+  }
+
+  /* GPU-hours and job counts that point at wasted allocation. rows: started rows; ok: those with a
+     summary. A sum with no usable row is null, so the page shows a dash and not a false zero. */
+  function waste(rows, ok) {
+    let lowTc = null, inactive = null, overJobs = 0, overH = null, short = 0, failed = 0, failedH = 0;
+    for (const r of rows) {
+      if (r.end != null && r.elapsed_s < SHORT_JOB_S) short += 1;
+      if (FAILED_STATES.includes(stateWord(r))) { failed += 1; failedH += r.gpu_hours; }
+    }
+    for (const r of ok) {
+      const hours = r.elapsed_s / 3600, n = fieldGpus(r, "gpu_pct");
+      if (r.tc != null) lowTc += r.tc < LOW_TC_PCT ? r.gpu_hours : 0;
+      if (r.gpu_pct != null && n) inactive += hours * n * (1 - Math.min(Math.max(r.gpu_pct, 0), 100) / 100);
+      if (r.low_duty_gpus != null) {
+        // some GPUs low while others work; every GPU low is an idle job, not too many GPUs
+        const over = r.summary_gpus >= 2 && r.low_duty_gpus > 0 && r.low_duty_gpus < r.summary_gpus;
+        overH += over ? hours * r.low_duty_gpus : 0;
+        if (over) overJobs += 1;
+      }
+    }
+    return { low_tc_gpu_hours: lowTc, inactive_gpu_hours: inactive, over_req_jobs: overJobs, over_req_gpu_hours: overH,
+             short_jobs: short, failed_jobs: failed, failed_gpu_hours: failedH };
+  }
 
   function aggregate(rowsIn) {
     const rows = rowsIn.filter((r) => !r.not_started);
@@ -196,62 +246,104 @@
       gpu_hours: allocH,
       summarized_gpu_hours: summH,
       summarized_share: allocH ? summH / allocH : null,
+      ...waste(rows, ok),
     };
     for (const key of MEAN_KEYS) {
       let num = 0, den = 0;
-      for (const r of ok) {
+      const vals = [];
+      for (const r of ok) {     // one read of r[key] per row: this loop runs over every row on each keystroke
+        const v = r[key];
+        if (v == null) continue;
+        vals.push(v);
         const n = fieldGpus(r, key);
-        if (r[key] != null && n) {
-          num += r.elapsed_s * r[key] * n;
-          den += r.elapsed_s * n;
-        }
+        num += r.elapsed_s * v * n;
+        den += r.elapsed_s * n;
       }
-      out[key] = { mean: den ? num / den : null, spread: spread(ok.filter((r) => r[key] != null).map((r) => r[key])) };
+      out[key] = { mean: den ? num / den : null, spread: spread(vals) };
     }
-    const cpu = ok.filter((r) => r.cpu_eff != null);
-    const avail = sum(cpu, (r) => r.cpu_avail_s);
-    out.cpu_eff = { mean: avail ? sum(cpu, (r) => r.cpu_used_s) / avail * 100 : null,
-                    spread: spread(cpu.map((r) => r.cpu_eff)) };
+    let used = 0, avail = 0, repS = 0, allocS = 0;
+    for (const r of ok) {
+      if (r.cpu_eff != null) { used += r.cpu_used_s; avail += r.cpu_avail_s; }
+      if (r.alloc_gpus) { repS += r.elapsed_s * fieldGpus(r, "gpu_pct"); allocS += r.elapsed_s * r.alloc_gpus; }
+    }
+    out.cpu_eff = { mean: avail ? used / avail * 100 : null, spread: spread(present(ok, "cpu_eff")) };
     for (const key of ["cpu_mem_peak_pct", "gpu_mem_peak_pct"]) {
-      const vals = ok.filter((r) => r[key] != null).map((r) => r[key]).sort((a, b) => a - b);
+      const vals = sortedNumbers(present(ok, key));
       out[key] = vals.length ? { median: percentile(vals, 0.5), max: vals[vals.length - 1] } : null;
     }
     for (const key of SEEN_KEYS) {
-      const vals = ok.filter((r) => r[key] != null);
-      out[key] = vals.length ? vals.filter((r) => r[key] === true).length / vals.length : null;
+      const vals = present(ok, key);
+      out[key] = vals.length ? vals.filter((v) => v === true).length / vals.length : null;
     }
-    const gpuOk = ok.filter((r) => r.alloc_gpus);
-    const allocS = sum(gpuOk, (r) => r.elapsed_s * r.alloc_gpus);
-    out.coverage = allocS ? sum(gpuOk, (r) => r.elapsed_s * fieldGpus(r, "gpu_pct")) / allocS : null;
+    out.coverage = allocS ? repS / allocS : null;
     return out;
   }
 
-  function groupKey(row, mode) {
-    if (mode === "array") return row.array_job || row.jobid;
-    // \p{Nd} matches what Python's \d matches in jobstats_web.group_key (any Unicode decimal digit).
-    if (mode === "family") return row.name.replace(/\p{Nd}+/gu, "#");
-    return row.name;
+  // Allocated GPU-hours of the started rows: aggregate(rows).gpu_hours without the rest of the work.
+  const totalGpuHours = (rows) => sum(rows, (r) => (r.not_started ? 0 : r.gpu_hours));
+
+  // A git, md5 or uuid style id: a whole token of 7+ characters, 0-9a-f only, with a letter after a digit.
+  // The character before it is kept as $1: a browser without lookbehind would reject this whole file.
+  // The same text is in jobstats_web.py.
+  const HEX_ID_RE = /(^|[^0-9A-Za-z])(?=[0-9a-f]*[0-9][0-9a-f]*[a-f])[0-9a-f]{7,}(?![0-9A-Za-z])/g;
+
+  const familyKeys = new Map();   // name -> key; the same names come back on every keystroke
+
+  /* Job name without its numbers: hex ids and digit runs become "#", then a trailing "#", "_", "-" or
+     "." goes. \p{Nd} matches what Python's \d matches (any Unicode decimal digit). */
+  function familyKey(name) {
+    let key = familyKeys.get(name);
+    if (key === undefined) {
+      key = name.replace(HEX_ID_RE, "$1#").replace(/\p{Nd}+/gu, "#").replace(/[#_\-.]+$/, "") || "(num)";
+      if (familyKeys.size >= 50000) familyKeys.clear();
+      familyKeys.set(name, key);
+    }
+    return key;
   }
 
-  /* Groups of the given rows, never-started rows excluded, largest GPU-hours first. */
-  function groupRows(rows, mode) {
+  const GROUP_SEP = "\u001f";   // between user and key; sacct output cannot carry it inside a field
+
+  function plainKey(row, mode) {
+    if (mode === "array") return row.array_job || row.jobid;
+    return mode === "family" ? familyKey(row.name) : row.name;
+  }
+
+  const withUser = (row, key, perUser) => (perUser ? row.user + GROUP_SEP + key : key);
+  const groupKey = (row, mode, perUser) => withUser(row, plainKey(row, mode), perUser);
+
+  /* What to show for a group: a family with one distinct name shows that name, so a dropped number is not
+     hidden. An empty name keeps the key. In array mode the job id stays. */
+  const groupLabel = (key, mode, names) => (mode === "family" && names.size === 1 && [...names.keys()][0]) || key;
+
+  // Map of value to count -> [value, count] pairs, most first, then by value.
+  const byCount = (map) => [...map.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+
+  /* Groups of the given rows, never-started rows excluded, largest GPU-hours first. key is the group's
+     id; label is what to show. totalHours, when above 0, sets each group's share of it. */
+  function groupRows(rows, mode, perUser, totalHours) {
     const map = new Map();
     for (const r of rows) {
       if (r.not_started) continue;
-      const k = groupKey(r, mode);
+      const plain = plainKey(r, mode), k = withUser(r, plain, perUser);
       let g = map.get(k);
-      if (!g) { g = { key: k, rows: [], names: new Map(), jobStates: {} }; map.set(k, g); }
+      if (!g) {
+        g = { key: k, label: plain, user: perUser ? r.user : null, rows: [], names: new Map(), users: new Map(), jobStates: {} };
+        map.set(k, g);
+      }
       g.rows.push(r);
       g.names.set(r.name, (g.names.get(r.name) || 0) + 1);
-      const st = r.state.split(" ")[0];
+      g.users.set(r.user, (g.users.get(r.user) || 0) + 1);
+      const st = stateWord(r);
       g.jobStates[st] = (g.jobStates[st] || 0) + 1;
     }
     const out = [];
     for (const g of map.values()) {
       g.agg = aggregate(g.rows);
-      g.gpuPctValues = g.rows.filter((r) => r.summary_state === "ok" && r.gpu_pct != null)
-        .map((r) => r.gpu_pct).sort((a, b) => a - b);
-      g.names = [...g.names.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+      g.gpuPctValues = [...sortedNumbers(present(g.rows.filter((r) => r.summary_state === "ok"), "gpu_pct"))];
+      g.label = groupLabel(g.label, mode, g.names);
+      g.names = byCount(g.names);
+      g.users = byCount(g.users);
+      g.share = Number.isFinite(totalHours) && totalHours > 0 ? g.agg.gpu_hours / totalHours : null;
       out.push(g);
     }
     out.sort((a, b) => (b.agg.gpu_hours - a.agg.gpu_hours) || (b.agg.jobs - a.agg.jobs) ||
@@ -379,7 +471,7 @@
     summary.mem_peak_b = used.length ? Math.max(...used) : null;
     summary.mem_peak_pct = pcts.length ? Math.max(...pcts) : null;
     const util = gpus.filter((g) => g.gpu_pct != null);
-    summary.low_duty = util.length ? util.filter((g) => g.gpu_pct < 20).length : null;
+    summary.low_duty = util.length ? util.filter((g) => g.gpu_pct < LOW_DUTY_PCT).length : null;
     for (const key of Object.keys(LINK_FIELDS)) {
       const vals = gpus.map((g) => g[key]).filter((v) => v != null);
       summary[key] = vals.length ? num(vals.reduce((a, v) => a + v / vals.length, 0)) : null;
@@ -416,7 +508,7 @@
   // Notes above the job page tables (decision 3, option B). The 20 % GPU line is jobstats'
   // (LOW_DUTY_PCT in jobstats_web.py); the GPU memory and CPU efficiency limits are our choice and
   // are open for review.
-  const NOTE_LIMITS = { low_gpu_pct: 20, gpu_mem_peak_pct: 25, cpu_eff: 20 };
+  const NOTE_LIMITS = { low_gpu_pct: LOW_DUTY_PCT, gpu_mem_peak_pct: 25, cpu_eff: 20 };
   const COVER_LABEL = { gpu_pct: "GPU %", sm: "SM", tc: "TC", dram: "DRAM", occ: "OCC", fp32: "FP32",
                         int: "INT", power_w: "power", gpu_mem: "GPU memory" };
 
@@ -673,20 +765,23 @@
   }
 
   /* Top 8 groups by plotted GPU-hours get a color (ties by key); the rest are SCATTER_OTHER. */
-  function scatterColors(points, mode) {
-    const hours = new Map();
+  function scatterColors(points, mode, perUser) {
+    const groups = new Map();
     for (const r of points) {
-      const k = groupKey(r, mode);
-      hours.set(k, (hours.get(k) || 0) + (r.gpu_hours || 0));
+      const plain = plainKey(r, mode), key = withUser(r, plain, perUser);
+      let g = groups.get(key);
+      if (!g) { g = { key, label: plain, user: perUser ? r.user : null, gpu_hours: 0, names: new Set() }; groups.set(key, g); }
+      g.names.add(r.name);
+      g.gpu_hours += r.gpu_hours || 0;
     }
-    const order = [...hours.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const order = [...groups.values()].sort((a, b) => b.gpu_hours - a.gpu_hours || (a.key < b.key ? -1 : 1));
     const colorByKey = new Map();
-    const legend = order.slice(0, SCATTER_COLORS.length).map(([key, h], i) => {
-      colorByKey.set(key, SCATTER_COLORS[i]);
-      return { key, gpu_hours: h, color: SCATTER_COLORS[i] };
+    const legend = order.slice(0, SCATTER_COLORS.length).map(({ names, ...g }, i) => {
+      colorByKey.set(g.key, SCATTER_COLORS[i]);
+      return { ...g, label: groupLabel(g.label, mode, names), color: SCATTER_COLORS[i] };
     });
     return {
-      colorOf: (r) => colorByKey.get(groupKey(r, mode)) || SCATTER_OTHER,
+      colorOf: (r) => colorByKey.get(groupKey(r, mode, perUser)) || SCATTER_OTHER,
       legend,
       other_groups: Math.max(0, order.length - SCATTER_COLORS.length),
     };
@@ -753,7 +848,8 @@
   return {
     MEAN_KEYS, SEEN_KEYS, FILTER_METRICS, HOOK_LIVE_S, UNWRITTEN_GRACE_S, DASH,
     parseQuery, filterRows, isUnwritten, sortRows, sortValue, GPU_ONLY_FILTERS, jobsQuery,
-    percentile, spread, aggregate, groupKey, groupRows,
+    percentile, spread, aggregate, familyKey, groupKey, groupRows, totalGpuHours,
+    LOW_TC_PCT, LOW_DUTY_PCT, SHORT_JOB_S, FAILED_STATES, GROUP_SEP,
     gpuTable, nodeRows, lifecycle, NOTE_LIMITS, jobNotes, gpuColor, summaryLabel, fmtPct, fmtNum, fmtGB, fmtElapsed, fmtGpuHours,
     TS_STEPS, TS_ORDER, tsTicks, tsTimeAxis, tsNearest, tsGpuLabels, tsStepText,
     COMPARE_MAX, compareBlock, compareToggle, parseCompare, compareList, compareSearch, compareSegments, compareMissing,

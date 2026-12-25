@@ -22,6 +22,21 @@ FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "jobstats_js1.json")
 SEP = "\x1f"
 
 
+# Made-up job name -> family key. test_jobstats_js.py runs the same table through the JS side.
+FAMILY_KEYS = {
+    "run_7": "run", "run-1": "run", "a.b-": "a.b", "train": "train", "sweep_lr3e4_s12": "sweep_lr#e#_s",
+    "123": "(num)", "12_34": "(num)", "": "(num)", "_-.": "(num)", "#": "(num)",
+    "eval_4c07d19a2be35f68": "eval", "x_91c4e7a_y": "x_#_y", "3fa9c1e": "(num)",       # hex ids
+    "fit_e250000": "fit_e", "x_abc1234_y": "x_abc#_y",                                # no letter after a digit
+    "deadbeef": "deadbeef", "x_1a2b3c_y": "x_#a#b#c_y",                               # no digit; 6 characters
+    "x_4071B926D_y": "x_#B#D_y", "x_91c4e7az_y": "x_#c#e#az_y",                        # uppercase; not a whole token
+    "a-91c4e7a.7c1d2e9f-x": "a-#.#-x", "caf\u00e991c4e7a": "caf\u00e9",                    # e-acute is no ASCII letter
+    "3fa9c1e_91c4e7a x": "#_# x", "x\n3fa9c1e\ny": "x\n#\ny",                            # ids one character apart; own line
+    "train\u0661\u0662": "train", "m\u0663b": "m#b", "x_1\n": "x_#\n",                  # any Unicode decimal digit
+    "7b-v1.2-pre": "#b-v#.#-pre",
+}
+
+
 def encode(payload):
     raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     return "JS1:" + base64.b64encode(gzip.compress(raw)).decode()
@@ -151,8 +166,8 @@ class DecodeTests(unittest.TestCase):
 
 class ParsingTests(unittest.TestCase):
     def test_user_is_parsed_and_on_the_row(self):
-        row, _ = row_from(sacct_line(user="hrant"))
-        self.assertEqual(row["user"], "hrant")
+        row, _ = row_from(sacct_line(user="alice"))
+        self.assertEqual(row["user"], "alice")
 
     def test_pipe_in_name_and_non_js1_comment(self):
         line = sacct_line(name="a|b|c", comment="admin note | with pipe")
@@ -383,9 +398,92 @@ class AggregateTests(unittest.TestCase):
         r, _ = row_from(sacct_line(jobid="2645_3", jobid_raw="2645", name="sweep_lr3e4_s12"))
         self.assertEqual(jw.group_key(r, "exact"), "sweep_lr3e4_s12")
         self.assertEqual(jw.group_key(r, "array"), "2645")
-        self.assertEqual(jw.group_key(r, "family"), "sweep_lr#e#_s#")
+        self.assertEqual(jw.group_key(r, "family"), "sweep_lr#e#_s")
         plain, _ = row_from(sacct_line(jobid="3337"))
         self.assertEqual(jw.group_key(plain, "array"), "3337")
+
+    def test_family_key(self):
+        for name, key in FAMILY_KEYS.items():
+            self.assertEqual(jw.group_key({"name": name}, "family"), key, name)
+
+    def test_group_key_per_user(self):
+        r, _ = row_from(sacct_line(jobid="2645_3", jobid_raw="2645", name="run_7", user="bob"))
+        for mode, key in (("name", "run_7"), ("array", "2645"), ("family", "run")):
+            self.assertEqual(jw.group_key(r, mode, True), "bob\x1f" + key)
+            self.assertEqual(jw.group_key(r, mode, per_user=False), jw.group_key(r, mode))
+
+    # The waste figures. Each row runs 3600 s unless said, so GPU-hours equal the GPU count.
+    @staticmethod
+    def _waste(**kw):
+        n = kw.get("alloc_gpus", 1)
+        r = {"not_started": False, "summary_state": "ok", "state": "COMPLETED", "elapsed_s": 3600,
+             "end": 1793003700, "alloc_gpus": n, "summary_gpus": n, "low_duty_gpus": 0}
+        r.update(dict.fromkeys(list(jw.MEAN_FIELDS) + list(jw.SEEN_FIELDS) +
+                               ["cpu_eff", "cpu_used_s", "cpu_avail_s", "cpu_mem_peak_pct", "gpu_mem_peak_pct"]))
+        r["field_gpus"] = {"gpu_pct": n, "tc": n}
+        r.update(kw)
+        r["gpu_hours"] = r["alloc_gpus"] * r["elapsed_s"] / 3600
+        return r
+
+    def test_waste_constants(self):
+        self.assertEqual((jw.LOW_TC_PCT, jw.LOW_DUTY_PCT, jw.SHORT_JOB_S), (2, 20, 60))
+        self.assertEqual(list(jw.FAILED_STATES), ["FAILED", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL"])
+
+    def test_low_tc_gpu_hours(self):
+        rows = [self._waste(tc=0, alloc_gpus=2), self._waste(tc=1.99), self._waste(tc=2, alloc_gpus=4),
+                self._waste(tc=None, alloc_gpus=8), self._waste(tc=0, summary_state="none", alloc_gpus=16)]
+        self.assertEqual(jw.aggregate(rows)["low_tc_gpu_hours"], 3)
+        self.assertEqual(jw.aggregate([self._waste(tc=50)])["low_tc_gpu_hours"], 0)
+        self.assertIsNone(jw.aggregate([self._waste(tc=None)])["low_tc_gpu_hours"])
+
+    def test_inactive_gpu_hours(self):
+        def hours(*rows):
+            return jw.aggregate(list(rows))["inactive_gpu_hours"]
+        self.assertEqual(hours(self._waste(gpu_pct=0, alloc_gpus=2)), 2)
+        self.assertEqual(hours(self._waste(gpu_pct=100)), 0)
+        self.assertEqual(hours(self._waste(gpu_pct=130)), 0)       # clamped, never negative
+        self.assertEqual(hours(self._waste(gpu_pct=-5)), 1)
+        # only the GPUs that reported count: 3 of 4
+        self.assertEqual(hours(self._waste(gpu_pct=50, alloc_gpus=4, field_gpus={"gpu_pct": 3})), 1.5)
+        self.assertEqual(hours(self._waste(gpu_pct=75), self._waste(gpu_pct=None)), 0.25)
+        self.assertIsNone(hours(self._waste(gpu_pct=None)))
+        self.assertIsNone(hours(self._waste(gpu_pct=50, field_gpus=None)))
+        self.assertIsNone(hours(self._waste(gpu_pct=50, summary_state="missing")))
+
+    def test_over_requested_gpus(self):
+        def over(*rows):
+            a = jw.aggregate(list(rows))
+            return a["over_req_jobs"], a["over_req_gpu_hours"]
+        self.assertEqual(over(self._waste(low_duty_gpus=1)), (0, 0))                     # one GPU, idle
+        self.assertEqual(over(self._waste(low_duty_gpus=4, alloc_gpus=4)), (0, 0))       # all low: idle job
+        self.assertEqual(over(self._waste(low_duty_gpus=0, alloc_gpus=4)), (0, 0))
+        self.assertEqual(over(self._waste(low_duty_gpus=3, alloc_gpus=4),
+                              self._waste(low_duty_gpus=1, alloc_gpus=2, elapsed_s=1800)), (2, 3.5))
+        self.assertEqual(over(self._waste(low_duty_gpus=None, alloc_gpus=4)), (0, None))
+        self.assertEqual(over(self._waste(low_duty_gpus=1, alloc_gpus=4, summary_state="missing")), (0, None))
+
+    def test_short_jobs(self):
+        rows = [self._waste(elapsed_s=59), self._waste(elapsed_s=60),
+                self._waste(elapsed_s=0, summary_state="missing"),
+                self._waste(elapsed_s=10, end=None, state="RUNNING", summary_state="missing"),
+                self._waste(elapsed_s=0, not_started=True, state="CANCELLED by 1001")]
+        self.assertEqual(jw.aggregate(rows)["short_jobs"], 2)
+
+    def test_failed_jobs(self):
+        states = ["CANCELLED by 1001", "TIMEOUT", "COMPLETED", "RUNNING", "PREEMPTED"]
+        a = jw.aggregate([self._waste(state=s, alloc_gpus=2) for s in states])
+        self.assertEqual((a["failed_jobs"], a["failed_gpu_hours"]), (0, 0))
+        states = ["FAILED", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL"]
+        rows = [self._waste(state=s, alloc_gpus=2, summary_state="missing") for s in states]
+        a = jw.aggregate(rows + [self._waste(state="TIMEOUT")])
+        self.assertEqual((a["failed_jobs"], a["failed_gpu_hours"]), (4, 8))
+
+    def test_waste_of_no_rows(self):
+        a = jw.aggregate([])
+        for key in ("low_tc_gpu_hours", "inactive_gpu_hours", "over_req_gpu_hours"):
+            self.assertIsNone(a[key], key)
+        for key in ("over_req_jobs", "short_jobs", "failed_jobs", "failed_gpu_hours"):
+            self.assertEqual(a[key], 0, key)
 
 
 class FakeSacct:
@@ -525,7 +623,8 @@ def gpu_cpu_text(gpu_ids, cpu_ids, extra=(), gpu_kw=None, cpu_kw=None):
 
 class GpuOnlyTests(RouteTestBase):
     URL = LimitTests.URL
-    KEYS = {"jobs", "counts", "window", "truncated", "total", "generated_at", "source"}
+    KEYS = {"jobs", "counts", "window", "truncated", "total", "generated_at", "source",
+            "sacct_at", "stale", "refresh"}
 
     def get(self, text, url, max_rows=None):
         with patch.object(jw, "run_capped", FakeSacct(text)), patch.object(jw, "MAX_ROWS", max_rows or jw.MAX_ROWS):

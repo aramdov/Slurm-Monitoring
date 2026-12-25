@@ -6,6 +6,7 @@ network call. Contract: jobstats step 10 spec (sections 4-7).
 """
 import base64
 import binascii
+import ctypes
 import gzip
 import json
 import logging
@@ -40,9 +41,25 @@ JSON_MAX = 2 * 1024 ** 2          # decompressed bytes of one payload
 MAX_SPAN_MS = 90 * 86400 * 1000
 MAX_ROWS = 60000
 GZIP_MIN_BYTES = 65536
-CACHE_TTL_S = 60
+CACHE_TTL_S = 60                  # job details, and past windows the row store does not hold
 CACHE_ENTRIES = 8
 CACHE_BYTES = 64 * 1024 ** 2
+# The row store (docs/superpowers/specs/2026-12-25-jobstats-loading-design.md)
+LIVE_SLACK_S = 300                # a window ending this close to now is live
+DELTA_TTL_S = 20                  # no new sacct call within this time of the last one
+DELTA_MARGIN_S = 1200             # a refresh looks back this much further; summaries land 10 to 14 min after a job ends
+SWEEP_EVERY_S = 1800              # how often a refresh also looks for late summaries
+SWEEP_MAX_S = 36 * 3600           # they were seen up to 24.1 h after the end
+CHUNK_S = 10 * 86400              # one load call covers at most about this much
+STORE_BYTES = 384 * 1024 ** 2
+STORE_ROW_OVERHEAD = 400          # bytes per entry besides its JSON
+BASE_SPAN_S = 30 * 86400 + 600    # rows kept once nobody has asked for a wider range for WIDE_IDLE_S
+WIDE_IDLE_S = 6 * 3600
+TRIM_ROWS = 20000                 # give memory back to the system after dropping this many rows at once
+STALE_MAX_S = 3600                # older rows are an error when they cannot be refreshed
+WARM_WAIT_S = 3                   # wait for another request's refresh when the store covers the window
+REFRESH_WAIT_S = 30               # and when it does not
+JOBS_GZIP_LEVEL = 4               # the spec has the size and time of levels 1 to 6
 DETAIL_ENTRIES = 64
 COMPARE_MAX = 4                   # jobs per comparison; COMPARE_MAX in static/jobstats-core.js
 TS_ENTRIES = 16                   # finished jobs' time-series bodies, stored as JSON bytes
@@ -75,7 +92,7 @@ METRIC_KEYS = (list(MEAN_FIELDS) + list(SEEN_FIELDS) +
 
 _sacct_slot = threading.Semaphore(1)     # admission: one sacct at a time, shared by all routes
 _cache_lock = threading.Lock()           # guards the dicts below; never held during I/O
-_explorer_cache = OrderedDict()          # (q_from_s, q_to_s) -> (ts, size, rows, unparsed)
+_explorer_cache = OrderedDict()          # (q_from_s, q_to_s) -> (ts, size, entries, unparsed); past windows only
 _detail_cache = OrderedDict()            # key -> (ts, body)
 _ts_cache = OrderedDict()                # finished jobs only, JSON bytes: (jobid, submit, step_s, agg, requested) ->
                                          # job page body; ("compare", jobid, submit, step_s, agg) -> SM points
@@ -93,6 +110,7 @@ class SourceError(Exception):
 def clear_caches():
     with _cache_lock:
         _explorer_cache.clear()
+        _store.clear()
         _detail_cache.clear()
         _ts_cache.clear()
 
@@ -377,6 +395,39 @@ def _spread(vals):
     return {"p10": _percentile(s, 0.1), "median": _percentile(s, 0.5), "p90": _percentile(s, 0.9)}
 
 
+# Limits of the waste figures. static/jobstats-core.js exports the same values.
+LOW_TC_PCT = 2                    # mean tensor-core % under this counts as no tensor-core work
+SHORT_JOB_S = 60                  # the collector's own cut: under this it stores JS1:Short
+FAILED_STATES = ("FAILED", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL")   # not TIMEOUT, not CANCELLED
+
+# A git, md5 or uuid style id: a whole token of 7+ characters, 0-9a-f only, with a letter after a digit.
+# The character before it is kept as group 1. The same text is in static/jobstats-core.js, which must do
+# without lookbehind for older browsers.
+HEX_ID_RE = re.compile(r"(^|[^0-9A-Za-z])(?=[0-9a-f]*[0-9][0-9a-f]*[a-f])[0-9a-f]{7,}(?![0-9A-Za-z])")
+DIGITS_RE = re.compile(r"\d+")
+
+
+def _waste(rows, ok):
+    """GPU-hours and job counts that point at wasted allocation. A sum with no usable row is None."""
+    tc = [r for r in ok if r["tc"] is not None]
+    duty = [(r, (r["field_gpus"] or {}).get("gpu_pct", 0)) for r in ok if r["gpu_pct"] is not None]
+    duty = [(r, n) for r, n in duty if n]
+    low = [r for r in ok if r["low_duty_gpus"] is not None]
+    # some GPUs low while others work; every GPU low is an idle job, not too many GPUs
+    over = [r for r in low if r["summary_gpus"] >= 2 and 0 < r["low_duty_gpus"] < r["summary_gpus"]]
+    failed = [r for r in rows if r["state"].split(" ")[0] in FAILED_STATES]
+    return {
+        "low_tc_gpu_hours": sum(r["gpu_hours"] for r in tc if r["tc"] < LOW_TC_PCT) if tc else None,
+        "inactive_gpu_hours": sum(r["elapsed_s"] / 3600 * n * (1 - min(max(r["gpu_pct"], 0), 100) / 100)
+                                  for r, n in duty) if duty else None,
+        "over_req_jobs": len(over),
+        "over_req_gpu_hours": sum(r["elapsed_s"] / 3600 * r["low_duty_gpus"] for r in over) if low else None,
+        "short_jobs": sum(1 for r in rows if r["end"] is not None and r["elapsed_s"] < SHORT_JOB_S),
+        "failed_jobs": len(failed),
+        "failed_gpu_hours": sum(r["gpu_hours"] for r in failed),
+    }
+
+
 def aggregate(rows):
     """Group summary. Reference implementation for the Groups view; never-started rows excluded."""
     rows = [r for r in rows if not r["not_started"]]
@@ -412,15 +463,19 @@ def aggregate(rows):
     rep = sum(r["elapsed_s"] * (r["field_gpus"] or {}).get("gpu_pct", 0) for r in ok if r["alloc_gpus"])
     alloc_s = sum(r["elapsed_s"] * r["alloc_gpus"] for r in ok if r["alloc_gpus"])
     out["coverage"] = rep / alloc_s if alloc_s else None
+    out.update(_waste(rows, ok))
     return out
 
 
-def group_key(row, mode):
+def group_key(row, mode, per_user=False):
+    """Mode "family" turns hex ids and digit runs into "#" and drops a trailing "#", "_", "-" or "."."""
     if mode == "array":
-        return row["array_job"] or row["jobid"]
-    if mode == "family":
-        return re.sub(r"\d+", "#", row["name"])
-    return row["name"]
+        key = row["array_job"] or row["jobid"]
+    elif mode == "family":
+        key = DIGITS_RE.sub("#", HEX_ID_RE.sub(r"\1#", row["name"])).rstrip("#_-.") or "(num)"
+    else:
+        key = row["name"]
+    return row["user"] + "\x1f" + key if per_user else key
 
 
 # ---------------------------------------------------------------- sacct access
@@ -491,26 +546,266 @@ def query_bounds(from_ms, to_ms):
     return (from_ms // 60000) * 60, -(-to_ms // 60000) * 60
 
 
-def explorer_rows(from_ms, to_ms):
+class _Entry:
+    """One job: its row as JSON bytes, plus the fields the jobs route filters, counts and sorts by."""
+    __slots__ = ("jobid_raw", "submit", "start", "end", "not_started", "alloc_gpus", "summary_state", "json")
+
+    def __init__(self, row):
+        for k in self.__slots__[:-1]:
+            setattr(self, k, row[k])
+        self.json = json.dumps(row, separators=(",", ":")).encode()
+
+    def __getitem__(self, k):       # reads like a row in filter_window() and _sort_key()
+        return getattr(self, k)
+
+
+def _entry_bytes(e):
+    return len(e.json) + STORE_ROW_OVERHEAD
+
+
+def explorer_rows(from_ms, to_ms, fresh=False):
+    """(entries, unparsed, time of the sacct call) for a past window the store does not hold."""
     q = query_bounds(from_ms, to_ms)
     now = time.time()
     with _cache_lock:
         hit = _explorer_cache.get(q)
-        if hit and now - hit[0] < CACHE_TTL_S:
+        if hit and not fresh and now - hit[0] < CACHE_TTL_S:
             _explorer_cache.move_to_end(q)
-            return hit[2], hit[3]
+            return hit[2], hit[3], hit[0]
     text = sacct(["-S", _iso_utc(q[0]), "-E", _iso_utc(q[1])])
     records, unparsed = parse_sacct(text)
-    rows = [build_row(rec, now)[0] for rec in records]
-    size = len(text) * 3
+    rows = [_Entry(build_row(rec, now)[0]) for rec in records]
+    size = sum(map(_entry_bytes, rows))
     if size > CACHE_BYTES:              # one result over the whole budget is served, not cached
-        return rows, unparsed
+        return rows, unparsed, now
     with _cache_lock:
         _explorer_cache[q] = (now, size, rows, unparsed)
         _explorer_cache.move_to_end(q)
         while len(_explorer_cache) > CACHE_ENTRIES or sum(v[1] for v in _explorer_cache.values()) > CACHE_BYTES:
             _explorer_cache.popitem(last=False)
-    return rows, unparsed
+    return rows, unparsed, now
+
+
+# ---------------------------------------------------------------- the row store
+
+class _Store:
+    """Every job that overlaps [from_s, now], as of delta_at. Read and changed under _cache_lock.
+    Entries are never changed in place, so a list of them can be used after the lock is released."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.rows = {}              # jobid_raw -> _Entry
+        self.bad = {}               # jobid_raw -> (lines that could not be parsed, latest time the job can have ended)
+        self.bytes = 0
+        self.from_s = None          # None: empty
+        self.delta_at = self.sweep_at = 0
+        self.span_s = self.wide_at = 0
+
+    def holds(self, from_s, now):
+        return self.from_s is not None and from_s >= self.from_s and now - self.delta_at <= CHUNK_S
+
+    def asked(self, from_s, now):
+        self.span_s = max(self.span_s, now - from_s)
+        if now - from_s > BASE_SPAN_S:
+            self.wide_at = now
+
+    def remove(self, key):
+        self.bytes -= _entry_bytes(self.rows.pop(key))
+
+
+_store = _Store()
+_refresh_lock = threading.Lock()         # held by the one request that is updating the store
+_load_waiter = threading.Lock()          # held by the one request that may wait for a load it needs
+
+
+def _bad_lines(text):
+    """Unparsed lines per raw job ID. A line break in a field splits one record over several lines."""
+    out, last = Counter(), ""
+    for line in text.split("\n"):
+        first, *rest = line.split(SEP)
+        if rest and first.isdigit():
+            last = first
+        if line and parse_sacct(line)[1]:
+            out[last] += 1
+    return out
+
+
+def _merge(text, now, end_s, load=False):
+    """Put sacct's answer into the store. Returns the IDs it was right about.
+
+    A requeued job has one record per run, all with the same ID, and sacct shows the newest one that overlaps
+    the queried window. A load goes back in time, so it never replaces an entry: that one came from a later
+    window. Other calls end now and replace all but newer runs. Only a load is held to STORE_BYTES."""
+    records, unparsed = parse_sacct(text)
+    held = _store.rows              # only the holder of _refresh_lock, which is the caller, changes it
+    new = {rec["jobid_raw"]: _Entry(build_row(rec, now)[0]) for rec in records
+           if rec["jobid_raw"] not in held or not load and (rec["submit"] or 0) >= (held[rec["jobid_raw"]].submit or 0)}
+    bad = _bad_lines(text) if unparsed else {}
+    with _cache_lock:
+        old = _store.rows
+        added = sum(_entry_bytes(e) - (_entry_bytes(old[k]) if k in old else 0) for k, e in new.items())
+        if load and _store.bytes + added > STORE_BYTES:
+            raise SourceError("too_large")
+        old.update(new)
+        _store.bytes += added
+        for k, n in bad.items():
+            _store.bad[k] = (n, max(end_s, _store.bad.get(k, (0, 0))[1]))
+    return new.keys()
+
+
+def _delta(now, sweep):
+    """One small call from a little before the last one until now. It returns every job that is open or
+    ended since. A sweep starts it earlier, at the oldest recent end that still has no summary."""
+    since = _store.delta_at - DELTA_MARGIN_S
+    if sweep:
+        since = min([since] + [e.end - 1 for e in _store.rows.values()
+                               if e.end is not None and e.end > now - SWEEP_MAX_S
+                               and e.summary_state == "missing" and not e.not_started])
+    seen = _merge(sacct(["-S", _iso_utc(since), "-E", _iso_utc(now + 60)]), now, now)
+    # An open job that did not come back has ended earlier than `since` (slurmdbd was behind), is hidden by an
+    # older run of the same job, or is gone. A lookup by ID covers all time, so its answer always counts.
+    lost = [k for k, e in _store.rows.items() if e.end is None and k not in seen]
+    if lost:
+        records, _ = parse_sacct(sacct(["-j", ",".join(lost), "-S", _iso_utc(0), "-E", _iso_utc(now + 60)]))
+        found = {r["jobid_raw"]: _Entry(build_row(r, now)[0]) for r in records}
+    with _cache_lock:
+        for k in lost:
+            _store.remove(k)
+            if k in found:
+                _store.rows[k] = found[k]
+                _store.bytes += _entry_bytes(found[k])
+        _store.delta_at = now
+        if sweep:
+            _store.sweep_at = now
+    return len(seen)
+
+
+def _extend(from_s, now):
+    """Load what is missing before from_s, newest first. A chunk that fails leaves the earlier ones in place."""
+    target = from_s - LIVE_SLACK_S          # so a client clock that is a little behind needs no extra call
+    hi = now + 60 if _store.from_s is None else _store.from_s
+    n = max(1, math.ceil((hi - target - 3600) / CHUNK_S))       # an hour over the chunk size is not worth a call
+    step, rows = (hi - target) / n, 0
+    for i in range(n):
+        lo = math.floor(target if i == n - 1 else hi - step)
+        text = sacct(["-S", _iso_utc(lo), "-E", _iso_utc(math.ceil(hi))])
+        rows += len(_merge(text, now, hi, load=True))
+        del text
+        with _cache_lock:
+            if _store.from_s is None:
+                _store.delta_at = _store.sweep_at = now
+            _store.from_s = hi = lo
+    return rows
+
+
+_malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None)      # glibc only
+
+
+def _slide(now):
+    """Move the start of the store forward with time and drop what ended before it."""
+    with _cache_lock:
+        if now - _store.wide_at > WIDE_IDLE_S:
+            _store.span_s = min(_store.span_s, BASE_SPAN_S)
+        from_s = math.floor(now - _store.span_s - 86400)
+        if _store.from_s is None or from_s <= _store.from_s:
+            return
+        _store.from_s = from_s
+        gone = [k for k, e in _store.rows.items() if e.end is not None and e.end < from_s]
+        for k in gone:
+            _store.remove(k)
+        _store.bad = {k: v for k, v in _store.bad.items() if v[1] >= from_s}
+    if len(gone) >= TRIM_ROWS and _malloc_trim:
+        _malloc_trim(0)             # glibc keeps freed rows otherwise
+
+
+def _refresh(from_s, fresh):
+    """Bring the store up to date for a window that starts at from_s. Returns (what was done, stale).
+    The caller holds _refresh_lock."""
+    now, kind, rows = time.time(), "none", 0
+    with _cache_lock:
+        if now - _store.delta_at > CHUNK_S:         # a delta would be as large as a load
+            _store.clear()
+        _store.asked(from_s, now)
+    if _store.from_s is not None and (fresh or now - _store.delta_at >= DELTA_TTL_S):
+        sweep = fresh or now - _store.sweep_at >= SWEEP_EVERY_S
+        try:
+            rows, kind = _delta(now, sweep), "sweep" if sweep else "delta"
+        except SourceError as e:
+            if from_s < _store.from_s or now - _store.delta_at > STALE_MAX_S:
+                raise
+            log.warning("jobstats refresh failed: %s", e.message)
+            return "none", True
+    if _store.from_s is None or from_s < _store.from_s:
+        rows, kind = _extend(from_s, now), "load"
+    if kind != "none":
+        _slide(now)
+        log.info("jobstats %s: %.2f s, %d rows from sacct; store %d rows, %.0f MB",
+                 kind, time.time() - now, rows, len(_store.rows), _store.bytes / 1e6)
+    return kind, False
+
+
+def _in_store(from_s, to_s):
+    """True for a window that ends now, or lies inside what the store holds."""
+    now = time.time()
+    with _cache_lock:
+        return to_s <= now + LIVE_SLACK_S and (to_s >= now - LIVE_SLACK_S or _store.holds(from_s, now))
+
+
+def store_rows(from_s, fresh=False):
+    """(entries, unparsed, sacct time, stale, what was done) from the store, refreshed first when that is due."""
+    asked_at = time.time()
+
+    def snapshot(kind="none", stale=None):
+        with _cache_lock:
+            now = time.time()
+            if not _store.holds(from_s, now):
+                return None
+            _store.asked(from_s, now)
+            if stale is None:
+                stale = now - _store.delta_at >= DELTA_TTL_S or (fresh and _store.delta_at < asked_at)
+            unparsed = sum(n for n, end in _store.bad.values() if end >= from_s)
+            return list(_store.rows.values()), unparsed, _store.delta_at, stale, kind
+
+    got = None if fresh else snapshot()
+    if got and not got[3]:
+        return got
+    del got                         # it would keep the rows that the refresh drops
+    if not _refresh_lock.acquire(blocking=False):
+        got = _wait_for_refresh(snapshot)
+        if got:
+            return got
+    try:
+        kind, stale = _refresh(from_s, fresh)
+        return snapshot(kind, stale)
+    finally:
+        _refresh_lock.release()
+
+
+def _wait_for_refresh(snapshot):
+    """Another request is updating the store. Returns rows from it, or None once this request holds _refresh_lock."""
+    if snapshot():
+        if _refresh_lock.acquire(timeout=WARM_WAIT_S):
+            return None
+        got = snapshot()
+        if got:                                         # else the store was emptied meanwhile: wait for its load
+            if time.time() - got[2] > STALE_MAX_S:
+                raise SourceError("busy", busy=True)
+            return got
+    if not _load_waiter.acquire(blocking=False):        # threads are few: one waiter, the rest retry
+        raise SourceError("busy", busy=True)
+    try:
+        deadline = time.monotonic() + REFRESH_WAIT_S
+        while time.monotonic() < deadline:
+            if _refresh_lock.acquire(timeout=0.25):
+                return None
+            got = snapshot()                            # the part this window needs may be in already
+            if got:
+                return got
+    finally:
+        _load_waiter.release()
+    raise SourceError("busy", busy=True)
 
 
 # ---------------------------------------------------------------- routes
@@ -521,10 +816,13 @@ def _envelope(body, source="sacct"):
 
 def _json_response(body):
     """Compact JSON; gzip level 6 when the client accepts it and the body exceeds GZIP_MIN_BYTES."""
-    data = json.dumps(body, separators=(",", ":")).encode()
+    return _json_bytes_response(json.dumps(body, separators=(",", ":")).encode(), 6)
+
+
+def _json_bytes_response(data, level):
     headers = {"Vary": "Accept-Encoding"}
     if "gzip" in request.headers.get("Accept-Encoding", "") and len(data) > GZIP_MIN_BYTES:
-        data = gzip.compress(data, 6)
+        data = gzip.compress(data, level)
         headers["Content-Encoding"] = "gzip"
     return Response(data, content_type="application/json", headers=headers)
 
@@ -572,7 +870,12 @@ def api_jobstats_jobs():
     if to_ms > (time.time() + 86400) * 1000:
         return _error("to is more than a day in the future", 400)
     gpu_only = request.args.get("gpus") == "1"     # any other value is the default
-    rows, unparsed = explorer_rows(from_ms, to_ms)
+    fresh = request.args.get("fresh") == "1"       # the Reload button
+    if _in_store(from_ms / 1000, to_ms / 1000):
+        rows, unparsed, sacct_at, stale, refresh = store_rows(from_ms / 1000, fresh)
+    else:
+        rows, unparsed, sacct_at = explorer_rows(from_ms, to_ms, fresh)
+        stale, refresh = False, "direct"
     if gpu_only:
         rows = [r for r in rows if r["alloc_gpus"] > 0]     # a new list: the cached one is shared
     selected = filter_window(rows, from_ms / 1000, to_ms / 1000, time.time())
@@ -583,15 +886,20 @@ def api_jobstats_jobs():
     counts["unparsed"] = unparsed
     counts["not_started"] = sum(1 for r in selected if r["not_started"])
     selected.sort(key=_sort_key, reverse=True)
-    return _json_response(_envelope({
-        "jobs": selected[:MAX_ROWS],
+    rest = json.dumps(_envelope({
         "counts": counts,
         "window": {"from": from_ms, "to": to_ms},
         "truncated": len(selected) > MAX_ROWS,
         "total": len(selected),
         "gpu_only": gpu_only,
         "timeseries": bool(config.PROMETHEUS_URL),
-    }))
+        "sacct_at": int(sacct_at * 1000),
+        "stale": stale,
+        "refresh": refresh,
+    }), separators=(",", ":")).encode()
+    # The rows are JSON already; only the fields around them are serialized here.
+    data = b'{"jobs":[' + b",".join([e.json for e in selected[:MAX_ROWS]]) + b"]," + rest[1:]
+    return _json_bytes_response(data, JOBS_GZIP_LEVEL)
 
 
 def _valid_submit(submit):
