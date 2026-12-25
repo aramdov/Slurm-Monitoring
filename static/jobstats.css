@@ -1,216 +1,202 @@
-/* Jobstats page. Uses the variables from style.css; layout follows the jobstats design preview. */
-
+/* The shared dashboard fills the viewport. Jobstats scrolls with the document. */
 body.jobstats-page {
   display: block;
   height: auto;
   min-height: 100vh;
-  overflow: auto;
-  --good: #4ade80;
-  --good-bg: rgba(34, 197, 94, 0.14);
+  overflow: visible;
+  color-scheme: dark;
+  font-size: 13px;
+  --text-muted: #adb1be;
+  --accent: #93c5fd;
+  --control: #747682;
+  --bad: #ff8585;
   --warn: #fbbf24;
-  --warn-bg: rgba(245, 158, 11, 0.14);
-  --bad: #f87171;
-  --bad-bg: rgba(239, 68, 68, 0.14);
+  --duty: #65cbb0;
+  --low: #ffbf72;
   --row-hl: #23232b;
-  --panel2: #131317;
 }
-
-.js-wrap { padding: 12px 16px 48px; max-width: 1800px; }
-.js-wrap[hidden] { display: none; }
-.js-lbl { color: var(--text-muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
-.js-hint { color: var(--text-muted); font-size: 11px; }
-.js-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: flex-end; }
-.js-row + .js-row { margin-top: 8px; }
-.js-chips { align-items: center; gap: 6px 10px; }
-.js-ctl { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.js-ctl[hidden] { display: none; }
-.js-grow { flex: 1 1 360px; }
-.js-inline { display: flex; gap: 6px; flex-wrap: wrap; }
-
-.js-controls { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 10px 12px; }
-.jobstats-page input[type=search], .jobstats-page input[type=number], .jobstats-page input[type=datetime-local],
-.jobstats-page select {
-  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);
-  border-radius: 4px; padding: 5px 8px; min-height: 28px; max-width: 100%;
+.jobstats-page [hidden] { display: none !important; }
+#js-updated { display: block; width: 26ch; text-align: right; line-height: 1.25; }
+.js-wrap { padding: 0 24px 48px; max-width: 1800px; margin: auto; font-variant-numeric: tabular-nums; }
+.js-wrap :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.js-wrap a, .js-sc-count summary { color: var(--accent); text-decoration: none; }
+.js-wrap a:hover { text-decoration: underline; }
+.js-dim, .js-lbl, .js-hint { color: var(--text-muted); }
+.js-lbl, .js-hint { font-size: 12px; line-height: 1.45; }
+.js-inline, .js-sc-bar, .js-cmpbar, .js-sechead, .js-title-row {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
-.jobstats-page input[type=search] { width: 100%; }
-.jobstats-page input[type=number] { width: 70px; }
-.jobstats-page input:focus-visible, .jobstats-page select:focus-visible, .jobstats-page button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.js-wrap button, .js-controls button {
-  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);
-  border-radius: 4px; padding: 4px 9px; min-height: 28px; cursor: pointer;
+.js-ctl { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.js-wrap :where(button, input:not([type=checkbox]), select, .js-options summary) {
+  font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--control); border-radius: 6px; padding: 5px 11px;
+  min-height: 36px; min-width: 0; max-width: 100%;
 }
-.js-wrap button:hover { border-color: #52525b; }
-
+.js-wrap :where(button, select, summary, input[type=checkbox]) { cursor: pointer; }
+.js-wrap :where(button, input, select):disabled { opacity: .5; cursor: not-allowed; }
+.js-wrap :where(button, select, .js-options summary):hover { border-color: var(--text-muted); background: var(--row-hl); }
+.js-wrap input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; vertical-align: middle; }
 .js-seg { display: inline-flex; }
-.js-seg[hidden] { display: none; }
 .js-seg button { border-radius: 0; margin-left: -1px; }
-.js-seg button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
-.js-seg button:last-child { border-radius: 0 4px 4px 0; }
-.js-seg button[aria-pressed="true"] { background: var(--row-bg); color: var(--text); border-color: var(--accent); position: relative; z-index: 1; }
-.js-chip { font-size: 11px; padding: 2px 7px; min-height: 24px; }
+.js-seg button:first-child { border-radius: 6px 0 0 6px; margin: 0; }
+.js-seg button:last-child { border-radius: 0 6px 6px 0; }
+.js-seg button[aria-pressed=true] { background: #192841; color: var(--accent); border-color: var(--accent); position: relative; z-index: 1; }
+.js-viewbar, .js-stats, .js-tabs, .js-tools { display: flex; align-items: center; }
+.js-viewbar { justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
+.js-tabs button {
+  height: 52px; padding: 0 17px; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+  background: transparent; color: var(--text-muted); font-size: 15px; font-weight: 600;
+}
+.js-tabs button:hover { color: var(--text); }
+.js-tabs button[aria-pressed=true] { color: var(--text); border-color: var(--accent); }
+.js-stats { gap: 16px; color: var(--text-muted); font-size: 12px; }
+.js-stats b { color: var(--text); }
+.js-stats button { border: none; padding: 0; color: var(--accent); background: transparent; text-decoration: underline; text-underline-offset: 4px; }
+.js-tools { gap: 8px; margin: 11px 0; }
+.js-range-tools { display: flex; gap: inherit; }
+#js-q { flex: 1; text-overflow: ellipsis; }
+#js-q::placeholder { color: var(--text-muted); }
+#js-reload { display: grid; place-items: center; width: 36px; padding: 0; }
+#js-active:not(:empty), #js-custom, #js-grouping, .js-sc-bar, #js-famwarn { margin: 0 0 10px; }
+#js-per-label { display: flex; gap: 7px; align-items: center; min-height: 36px; cursor: pointer; }
+#js-job-sort, #js-group-sort, #js-mode { display: none; }
+.js-wrap .js-chip { min-height: 28px; padding: 3px 8px; font-size: 12px; }
+.js-msg, .js-warn, .js-note { background: var(--surface); padding: 10px 12px; margin: 8px 0; border-radius: 6px; line-height: 1.5; }
+.js-warn { border-left: 3px solid var(--warn); }
+.js-note { color: var(--text-muted); }
+.js-msg.bad, .jobstats-page .js-ts-status.bad, .js-pill.bad, .st-FAILED, .st-OUT_OF_MEMORY, .st-NODE_FAIL, .st-BOOT_FAIL { color: var(--bad); }
+.st-TIMEOUT, .st-CANCELLED, .st-PREEMPTED, .js-pill.warn, .js-msg.warn { color: var(--warn); }
+.js-pill.na { color: var(--text-muted); }
 
-.js-viewbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 12px 0 8px; }
-.js-tabs button { font-weight: 600; padding: 5px 14px; }
-.js-stats { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--text-muted); font-size: 11px; }
-.js-stats b { color: var(--text); font-weight: 600; font-size: 12px; }
+/* Native drawers */
+.js-drawer {
+  margin: 0 0 0 auto; border: 0; border-left: 1px solid var(--border); padding: 0 20px 24px;
+  width: min(100%, 440px); max-width: 100%; height: 100dvh; max-block-size: 100dvh;
+  background: var(--surface); color: var(--text); line-height: 1.5;
+}
+.js-drawer::backdrop { background: #0009; }
+.js-drawer form { display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 2;
+  background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 0; }
+.js-drawer h2 { margin: 0; font-size: 18px; }
+.js-drawer h3 { margin: 20px 0 6px; font-size: 15px; }
+.js-drawer > :is(.js-lbl, .js-inline, .js-ctl, button) { margin-top: 18px; }
+.js-drawer > .js-lbl { display: block; margin-bottom: 6px; }
+#js-tokens .js-lbl { flex: 1 1 100%; }
+.js-drawer .js-inline .js-ctl { flex: 1 1 40%; }
+.js-drawer ul { margin: 0; padding-left: 18px; }
+.js-drawer li { margin: 8px 0; }
+.js-drawer dl { margin: 0; }
+.js-drawer dl div { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--border); }
+.js-wrap dt { color: var(--text-muted); }
+.js-wrap dd { margin: 0; }
+#js-choices { display: grid; grid-template-columns: repeat(2, 1fr); margin-top: 12px; }
+#js-choices label { display: flex; gap: 9px; align-items: center; padding: 8px 4px; min-height: 40px; overflow-wrap: anywhere; }
+#js-choices input { flex: none; }
+#js-choices label:hover { background: var(--row-hl); }
 
-.js-msg { border: 1px solid var(--border); background: var(--surface); padding: 10px 12px; margin: 8px 0; border-radius: 4px; }
-.js-msg.bad { border-color: var(--bad); color: var(--bad); }
-.js-msg[hidden], .js-warn[hidden] { display: none; }
-.js-warn { border-left: 3px solid var(--warn); background: var(--warn-bg); padding: 7px 10px; margin: 8px 0; font-size: 11px; }
-
-/* tables */
-.js-tw { overflow: auto; max-height: calc(100vh - 210px); min-height: 160px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel2); }
-.js-tw[hidden] { display: none; }
-.js-table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.js-table th, .js-table td { padding: 4px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; vertical-align: middle; }
-.js-table thead th { position: sticky; z-index: 2; background: var(--surface); }
-.js-table thead tr.js-head th { top: 0; color: var(--text-muted); font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
-.js-table thead tr.js-total th { top: var(--headh, 25px); font-weight: 600; color: var(--text); background: #1b1b21; border-bottom: 1px solid #3f3f46; }
+/* Only a table wider than its box gets an independent viewport. */
+.js-tw, .js-scroll { border: 1px solid var(--border); border-radius: 8px; background: #131317; min-width: 0; }
+.js-tw.js-wide { overflow: auto; max-height: 72vh; }
+.js-scroll { overflow-x: auto; }
+.js-table { border-collapse: separate; border-spacing: 0; width: 100%; }
+.js-table th, .js-table td {
+  padding: 0 9px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; vertical-align: middle;
+}
+.js-table td { height: 32px; }
+.js-table thead { position: sticky; top: 0; z-index: 2; }
+.js-table th { font-size: 12px; background: var(--surface); color: var(--text-muted); height: 36px; }
+.js-total th { height: 30px; font-weight: 500; color: var(--text); background: var(--row-bg); }
 .js-table .n { text-align: right; }
-.js-table th button.js-sort { all: unset; cursor: pointer; display: inline-flex; gap: 3px; align-items: center; }
-.js-table th button.js-sort:focus-visible { outline: 2px solid var(--accent); }
-.js-table th .ar { color: var(--accent); min-width: 8px; }
-.js-table tbody tr:hover > td { background: var(--row-hl); }
-.js-table td.name { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
-.js-table td.nodes { max-width: 220px; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); }
-.js-table a { color: #93c5fd; text-decoration: none; }
-.js-table a:hover { text-decoration: underline; }
-.js-dim { color: var(--text-muted); }
+.js-wrap .js-sort { border: 0; display: inline-flex; align-items: center; gap: 4px; padding: 0; min-height: 32px; background: transparent; }
+.js-wrap .js-sort:hover, .js-sort .ar { color: var(--accent); }
+.js-sort .ar:empty { display: none; }
+.js-table tbody tr:hover, .js-table tr.js-open { background: var(--row-hl); }
+.js-table td:is(.name, .nodes, [data-label="Group"]), #js-jobs .js-total .name { overflow: hidden; text-overflow: ellipsis; }
+.js-table td.name, .js-table td[data-label="Group"] { width: 100%; min-width: var(--name-width, 150px); max-width: 1px; }
+.js-scroll, .js-tw.js-wide { --name-width: calc(34ch + 18px); }
+#js-jobs .js-total .name { max-width: 1px; }
+.js-table td.nodes { max-width: 215px; color: var(--text-muted); }
+.js-pick label { display: grid; place-items: center; min-width: 22px; height: 30px; cursor: pointer; }
+.js-barcell { display: inline-grid; grid-template-columns: 6ch 52px; align-items: center; gap: 6px; }
+.js-bv { text-align: right; }
+.js-bar { height: 6px; background: #383841; border-radius: 2px; overflow: hidden; }
+.js-bar-fill { display: block; height: 100%; }
+.js-gputable tbody tr.js-low > td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+.js-more { margin-top: 10px; }
 
-.st-COMPLETED { color: var(--good); }
-.st-FAILED, .st-OUT_OF_MEMORY, .st-NODE_FAIL, .st-BOOT_FAIL { color: var(--bad); }
-.st-TIMEOUT, .st-CANCELLED, .st-PREEMPTED { color: var(--warn); }
-.st-RUNNING, .st-PENDING { color: #93c5fd; }
-
-.js-badge { display: inline-block; min-width: 44px; text-align: right; color: #fff; border-radius: 3px; padding: 1px 5px; }
-.js-pill { display: inline-block; font-size: 10px; line-height: 1; padding: 3px 5px; border: 1px solid; border-radius: 3px; }
-.js-pill.ok { color: var(--good); border-color: var(--good); background: var(--good-bg); }
-.js-pill.warn { color: var(--warn); border-color: var(--warn); background: var(--warn-bg); }
-.js-pill.bad { color: var(--bad); border-color: var(--bad); background: var(--bad-bg); }
-.js-pill.na { color: var(--text-muted); border-color: transparent; }
-
-/* groups */
-#js-groups tbody tr.js-grow-row { cursor: pointer; }
-#js-groups tbody tr.js-open > td { background: var(--row-hl); }
+/* Group details have no say in the intrinsic width of the outer table. */
+.js-grow-row { cursor: pointer; }
 .js-key { font-weight: 600; }
-.js-tw .js-tog { display: inline-block; width: 12px; color: var(--text-muted); }
-.js-members { display: block; color: var(--text-muted); font-size: 10.5px; white-space: normal; max-width: 360px; }
-.js-allnames { max-width: none; margin: 6px 0; }
-.js-sub > td { padding: 0 0 8px 22px; background: var(--bg); }
-.js-sub .js-table { font-size: 11px; border-left: 2px solid var(--accent); }
-.js-sub .js-table thead th { position: static; }
+.js-key .js-dim { font-weight: 400; }
+.js-low-tc > span { color: var(--warn); text-decoration: underline dotted; text-underline-offset: 4px; }
+.js-wrap .js-fold { background: transparent; border: none; color: var(--accent); }
+.js-fold::before { content: "▸ "; }
+.js-fold[aria-expanded=true]::before { content: "▾ "; }
+.js-table .js-sub > td { padding: 0; white-space: normal; background: var(--bg); }
+.js-detail { contain: inline-size; padding: 12px; overflow-wrap: anywhere; }
+/* In a wide table the open row stays as wide as the box, not the table. */
+.js-tw.js-wide { container-type: inline-size; }
+.js-wide .js-detail { position: sticky; left: 0; width: 100cqw; }
+.js-detail p { margin: 8px 0; color: var(--text-muted); max-block-size: 5lh; overflow-y: auto; }
+.js-detail b { color: var(--text); }
+.js-summary { display: flex; gap: 10px 22px; flex-wrap: wrap; margin: 0 0 12px; }
+.js-summary dt { font-size: 12px; margin-bottom: 3px; }
+.js-summary dd { min-height: 20px; }
 .js-spread { display: inline-flex; align-items: center; gap: 6px; }
 svg.js-strip .ax { stroke: #3f3f46; }
 svg.js-strip .dot { fill: #93c5fd; opacity: 0.55; }
 svg.js-strip .q { stroke: #a1a1aa; stroke-width: 1.2; }
 svg.js-strip .med { stroke: #f4f4f5; stroke-width: 2.4; }
 
-.js-more { margin-top: 8px; }
-.js-more button[hidden] { display: none; }
-.js-note { border: 1px solid var(--border); background: var(--surface); border-radius: 4px; padding: 10px 12px; margin-top: 14px; color: #a1a1aa; line-height: 1.5; }
-.js-note b { color: var(--text); }
-.js-note ul { margin: 4px 0 0; padding-left: 18px; }
-.js-note code, .js-warn code, .js-hint code { color: var(--text); }
-
-/* job view (M4 fills in the per-GPU table) */
-.js-jobhead { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); border: 1px solid var(--border); border-radius: 4px; background: var(--surface); margin: 10px 0; }
-.js-jobhead div { padding: 7px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); min-width: 0; }
-.js-jobhead .k { display: block; color: var(--text-muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
-.js-jobhead .v { display: block; font-size: 12.5px; overflow-wrap: anywhere; }
-.js-cmd { display: flex; gap: 6px; align-items: center; margin: 8px 0; }
-.js-cmd input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; width: 220px; }
-
-@media (max-width: 700px) {
-  .js-wrap { padding: 10px 16px 40px; }
-  .js-tw { max-height: none; }
-  .js-table thead th { position: static; }
-}
-.js-jobtitle { font-size: 15px; margin: 4px 0 0; overflow-wrap: anywhere; }
-.js-back { color: #93c5fd; text-decoration: none; }
-
-/* job view: per-GPU and per-node tables */
-.js-sechead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin: 16px 0 6px; }
-.js-sechead h3 { font-size: 12px; margin: 0; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text); }
-.js-tw.js-tw-auto { max-height: none; min-height: 0; }
-.js-barcell { display: inline-flex; align-items: center; gap: 6px; }
-.js-bv { min-width: 44px; text-align: right; }
-.js-bar { display: inline-block; width: 90px; height: 8px; background: #27272a; border-radius: 2px; overflow: hidden; }
-.js-bar-fill { display: block; height: 100%; }
-.js-gputable tbody tr.js-low > td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
-
+/* Job and comparison views */
+.js-title-row { justify-content: space-between; }
+.js-jobtitle { font-size: 19px; overflow-wrap: anywhere; margin: 4px 0; }
+.js-jobhead { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); margin: 12px 0; gap: 1px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); overflow: hidden; }
+.js-jobhead div { padding: 10px; box-shadow: 0 0 0 1px var(--border); min-width: 0; }
+.js-jobhead .k { display: block; color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
+.js-jobhead .v { overflow-wrap: anywhere; }
+.js-cmd { display: flex; gap: 6px; margin: 8px 0; }
+.js-sechead { margin: 16px 0 6px; }
+.js-sechead h3 { font-size: 15px; margin: 0; }
+.js-sechead button { margin-left: auto; }
+.js-cmpbar { margin: 0 0 10px; }
+#js-cmp-chips { min-width: 0; }
+.js-cmp-chip { max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.js-wrap :is(.js-cmp-go, .js-ts-go) { background: #192841; border-color: var(--accent); color: var(--accent); }
 /* Job page time series (jobstats-charts.js) */
 .js-ts { margin-top: 18px; }
 .js-ts-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 14px; background: var(--surface);
-  border: 1px solid var(--border); border-radius: 4px; padding: 8px 12px; }
-.js-ts-bar button[disabled], .js-ts-bar select[disabled] { opacity: 0.55; cursor: default; }
-.js-ts-status { margin: 8px 0 4px; color: var(--text-muted); font-size: 12px; }
-.js-ts-status.bad { color: var(--bad); }
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.js-wrap .js-ts-status { margin: 8px 0 4px; color: var(--text-muted); font-size: 12px; }
+
 .js-ts-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
-.js-ts-chips[hidden] { display: none; }
-.js-ts-chip { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 12px; }
+.js-ts-chip { display: inline-flex; align-items: center; gap: 6px; }
 .js-ts-chip[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
-.js-ts-sw { display: inline-block; flex: none; }
+.js-ts-sw { flex: none; }
 .js-ts-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 900px) { .js-ts-charts { grid-template-columns: minmax(0, 1fr); } }
-.js-ts-card { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px 6px; min-width: 0; }
+.js-ts-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px 6px; min-width: 0; }
 .js-ts-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.js-ts-title { font-family: var(--font-mono); font-weight: 600; font-size: 13px; color: var(--text); }
-.js-ts-unit { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+.js-ts-title, .js-sc-title { font-weight: 600; font-size: 13px; }
+.js-ts-unit { font-size: 12px; color: var(--text-muted); }
 .js-ts-svg { display: block; width: 100%; height: auto; touch-action: pan-y; }
 .js-ts-gl line { stroke: var(--border); stroke-width: 1; }
 .js-ts-gl .js-ts-axis { stroke: #52525b; }
-.js-ts-tick, .js-ts-axl, .js-ts-alloclab { fill: var(--text-muted); font-family: var(--font-mono); font-size: 10px; }
-.js-ts-axl { font-size: 10.5px; }
+.js-ts-tick { fill: var(--text-muted); font-size: 10px; }
+.js-ts-axl { fill: var(--text-muted); font-size: 10.5px; }
 .js-ts-alloc { stroke: #a1a1aa; stroke-width: 1; stroke-dasharray: 5 4; }
-.js-ts-alloclab { fill: #a1a1aa; }
+.js-ts-alloclab { fill: #a1a1aa; font-size: 10px; }
 .js-ts-line { fill: none; stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; transition: opacity 0.1s; }
 .js-ts-line.dim { opacity: 0.15; }
 .js-ts-line.hl { stroke-width: 2.4; }
 .js-ts-cross { stroke: var(--text); stroke-width: 1; opacity: 0.55; pointer-events: none; }
 .js-ts-hit { fill: transparent; cursor: crosshair; }
-.js-ts-read { font-family: var(--font-mono); font-size: 11px; color: var(--text); min-height: 2.6em; line-height: 1.3;
+.js-ts-read { font-size: 11px; min-height: 2.6em; line-height: 1.3;
   overflow-wrap: anywhere; }
 .js-ts-empty { display: flex; align-items: center; justify-content: center; min-height: 140px; color: var(--text-muted);
   border: 1px dashed var(--border); border-radius: 4px; margin-top: 8px; }
 
-/* Scatter view */
-#js-scatter-wrap { position: relative; margin-top: 8px; }
-#js-scatter-wrap[hidden], #js-sc-bar[hidden] { display: none; }
-.js-sc-count { color: var(--text-muted); font-size: 12px; margin: 4px 0 8px; }
-.js-sc-plots { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; max-width: 900px; }
-.js-sc-plots.js-sc-split { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: none; }
-@media (max-width: 900px) { .js-sc-plots.js-sc-split { grid-template-columns: minmax(0, 1fr); } }
-.js-sc-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px 6px; min-width: 0; }
-.js-sc-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; }
-.js-sc-title { font-family: var(--font-mono); font-weight: 600; font-size: 13px; color: var(--text); }
-.js-sc-canvas { display: block; width: 100%; touch-action: pan-y; }
-.js-sc-empty { padding: 40px 12px; text-align: center; color: var(--text-muted); background: var(--surface); border: 1px dashed var(--border); border-radius: 4px; }
-.js-sc-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 10px 0 4px; font-size: 12px; }
-.js-sc-li { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); }
-.js-sc-key { color: var(--text); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.js-sc-sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; }
-.js-sc-sw-ring { background: var(--text-muted); box-shadow: 0 0 0 1.5px #e4e4e7; }
-.js-sc-sw-hollow { border: 1.5px solid var(--text-muted); }
-.js-sc-notes p { margin: 4px 0; }
-.js-sc-tip { position: absolute; z-index: 5; pointer-events: none; min-width: 180px; max-width: 320px; background: var(--bg);
-  border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font-size: 12px; font-family: var(--font-mono);
-  overflow-wrap: anywhere; }
-.js-sc-tip[hidden] { display: none; }
-.js-sc-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.js-sc-ax { display: inline-flex; align-items: center; gap: 4px; }
-
-/* Compare: ticked jobs, and the page of stacked charts */
-.js-pick { width: 1%; }
-.js-pick input { margin: 0; vertical-align: middle; cursor: pointer; }
-.js-pick input:disabled { cursor: not-allowed; opacity: 0.35; }
-.js-cmpbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0; padding: 8px 12px;
-  background: var(--surface); border: 1px solid var(--accent); border-radius: 4px; }
-.js-cmpbar[hidden] { display: none; }
-.js-cmp-chip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.js-cmp-go { font-weight: 600; }
-.js-cmp-go:disabled { opacity: 0.55; cursor: default; }
 .js-cmp-ctl { margin: 10px 0; }
 .js-cmp-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .js-cmp-card .js-ts-head { flex-wrap: wrap; }
@@ -221,3 +207,130 @@ svg.js-strip .med { stroke: #f4f4f5; stroke-width: 2.4; }
 .js-cmp-miss { fill: var(--warn); opacity: 0.16; }
 .js-cmp-end { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 3; }
 .js-cmp-read { min-height: 1.4em; }
+
+/* Scatter */
+.js-sc-ax { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.js-options { position: relative; }
+.js-options summary { display: flex; align-items: center; gap: 6px; }
+.js-options summary::before { content: "▸"; }
+.js-options[open] summary::before { content: "▾"; }
+.js-options > div { position: absolute; top: calc(100% + 4px); right: 0; display: grid; gap: 8px; z-index: 3;
+  background: var(--surface); border: 1px solid var(--control); box-shadow: 0 6px 24px #0009; padding: 12px; border-radius: 8px; width: max-content; }
+#js-scatter-wrap { position: relative; }
+.js-sc-count { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; color: var(--text-muted); margin-bottom: 10px; }
+.js-sc-count details[open] { flex-basis: 100%; }
+.js-sc-layout, .js-sc-plots { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.js-sc-layout { align-items: start; }
+.js-sc-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px 24px; padding: 6px 0; font-size: 12px; }
+.js-sc-li { display: inline-flex; gap: 6px; align-items: center; min-width: 0; }
+.js-sc-key { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.js-sc-li .js-dim { margin-left: auto; white-space: nowrap; }
+.js-sc-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px 6px; min-width: 0; }
+.js-sc-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.js-sc-canvas { display: block; width: 100%; touch-action: pan-y; }
+.js-sc-empty { padding: 40px 12px; text-align: center; color: var(--text-muted); background: var(--surface); border: 1px dashed var(--border); border-radius: 4px; }
+.js-sc-sw { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.js-sc-sw-ring { background: var(--text-muted); box-shadow: 0 0 0 1.5px #e4e4e7; }
+.js-sc-sw-hollow { border: 1.5px solid var(--text-muted); }
+.js-sc-notes p { margin: 4px 0; }
+.js-sc-tip { position: absolute; z-index: 5; pointer-events: none; min-width: 180px; max-width: min(320px, 100%); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font-size: 12px;
+  overflow-wrap: anywhere; }
+
+@media (min-width: 1151px) {
+  /* Lets the member table fit at 1440 px. Narrower pages scroll it anyway and keep the long names. */
+  .js-detail .js-scroll { --name-width: calc(28ch + 12px); }
+  .js-detail .js-table :is(th, td) { padding-inline: 6px; }
+}
+@media (max-width: 1150px) {
+  .js-wrap { padding-inline: 16px; }
+  .js-table th, .js-table td { padding-inline: 6px; }
+  .js-table td { font-size: 12px; }
+  .js-tw { --name-width: 110px; }
+  .js-sc-bar { font-size: 12px; }
+  .js-sc-bar :is(button, select, summary) { padding-inline: 6px; }
+}
+@media (min-width: 901px) {
+  /* The stale text is wider than the slot. It grows to the left on one line and the tabs stay put. */
+  #js-updated { display: flex; justify-content: flex-end; white-space: nowrap; }
+  .js-sc-layout:not(:has(.js-sc-split)) { grid-template-columns: minmax(0, 1fr) minmax(280px, 24%); }
+  .js-sc-split { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  body.jobstats-page { font-size: 12px; }
+  .jobstats-page .header { padding: 8px 12px 0; gap: 4px; }
+  .jobstats-page .header h1 { flex: none; font-size: 16px; }
+  .jobstats-page .nav-tabs { order: 1; flex-basis: 100%; }
+  .jobstats-page .nav-tab { flex: 1; text-align: center; padding: 12px 4px; font-size: 12px; }
+  .jobstats-page .controls { flex: 1; min-width: 0; justify-content: flex-end; }
+  #js-updated { width: auto; }
+  .js-wrap { padding-inline: 12px; }
+  .js-wrap :where(button, select, input:not([type=checkbox]), .js-options summary) { min-height: 42px; padding-inline: 6px; }
+  .js-tabs, .js-stats { width: 100%; }
+  .js-tabs button { flex: 1; height: 42px; font-size: 14px; }
+  .js-stats { justify-content: space-between; font-size: 11px; gap: 4px; }
+  .js-stats button { white-space: nowrap; min-height: 34px; }
+  .js-tools { flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  #js-job-sort { display: block; width: 88px; }
+  #js-reload { width: 42px; }
+  .js-range-tools { order: 1; flex: 1 0 100%; flex-wrap: wrap; }
+  .js-range-tools button { min-width: 36px; }
+  #js-range { flex: 1 0 auto; }
+  #js-range button { flex: 1 0 auto; padding-inline: 3px; }
+  #js-custom label { max-width: 100%; }
+  #js-grouping { margin-bottom: 8px; justify-content: space-between; }
+  #js-by { display: none; }
+  #js-mode, #js-group-sort { display: block; width: 34%; }
+  #js-per-label { min-height: 42px; }
+  #js-preset { width: 100%; }
+  #js-preset button { flex: 1; padding: 3px; font-size: 11px; }
+  .js-sc-ax { flex: 1 1 156px; }
+  .js-sc-ax select { width: 100%; }
+  .js-options { margin-left: auto; }
+  .js-drawer { padding-inline: 14px; }
+  .js-wrap .js-chip, #js-choices label { min-height: 42px; }
+  .js-jobtitle { font-size: 16px; }
+  .js-jobhead { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .js-ts-head { flex-wrap: wrap; }
+  .js-ts-charts .js-ts-tick, .js-ts-charts .js-ts-axl, .js-ts-charts .js-ts-alloclab { font-size: 15px; }
+  .js-cmpbar { flex-wrap: nowrap; justify-content: space-between; }
+  #js-cmp-chips { display: none; }
+
+  /* Same cells as desktop. Only the outer explorer tables become lists. */
+  .js-tw > table, .js-tw > table > tbody { display: block; }
+  .js-tw > table > thead { display: none; }
+  .js-tw > table > tbody > tr { display: flex; flex-wrap: wrap; align-items: center; padding: 6px 10px 10px;
+    gap: 5px 12px; border-bottom: 1px solid var(--border); }
+  .js-tw > table.js-table > tbody > tr > td { display: block; padding: 0; border: 0; height: auto; max-width: 100%;
+    white-space: normal; overflow-wrap: anywhere; text-align: left; }
+  .js-tw > table > tbody > tr > td[data-label]::before { display: block; content: attr(data-label); font-size: 11px; color: var(--text-muted); margin-bottom: 3px; }
+  #js-jobs .js-bv, .js-grow-row .js-bv { text-align: left; }
+  .js-tw > table > tbody > tr > td:is(.js-pick, .name, [data-label="Job ID"], [data-label="State"], [data-label="Group"], [data-label="User"])::before { display: none; }
+  /* Extend the hit area into the row padding without pushing the ID away. */
+  #js-jobs td.js-pick { order: -4; width: 20px; }
+  #js-jobs .js-pick label { position: relative; right: 10px; width: 36px; height: 42px; }
+  #js-jobs td[data-label="Job ID"] { order: -3; }
+  #js-jobs td[data-label="User"] { order: -2; }
+  #js-jobs td[data-label="State"] { order: -1; margin-left: auto; }
+  #js-jobs td.name { font-weight: 600; }
+  #js-jobs .js-running:has([data-label="State"]) td[data-label="End"] { display: none; }
+  #js-groups tr.js-grow-row { display: grid; grid-template-columns: minmax(0, 1fr) 13ch 7ch;
+    padding-block: 10px; gap: 8px 10px; align-items: start; }
+  /* Group and User share the first row, apart from the value columns below. */
+  #js-groups .js-grow-row > td:is([data-label="Group"], [data-label="User"]) { grid-area: 1 / 1 / auto / -1; white-space: nowrap; }
+  #js-groups .js-grow-row > td[data-label="Group"] { width: auto; margin-right: 16ch; }
+  #js-groups .js-grow-row > td[data-label="User"] { justify-self: end; max-width: 15ch; overflow: hidden; text-overflow: ellipsis; }
+  #js-groups .js-grow-row > td[data-label="GPU %"] { grid-column-start: 1; }
+  #js-groups .js-grow-row > td:has(.js-spread) { grid-column: 1 / -1; }
+  #js-groups .js-sub { padding: 0; }
+  #js-groups .js-sub > td { width: 100%; }
+  .js-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .js-spread { flex-wrap: wrap; }
+}
+@media (max-width: 380px) {
+  .js-tools { gap: 4px; font-size: 11px; }
+  #js-job-sort { width: 66px; }
+  #js-range button { padding-inline: 1px; }
+  #js-mode, #js-group-sort { width: 31%; }
+}

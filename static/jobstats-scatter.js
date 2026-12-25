@@ -1,7 +1,6 @@
-/* Explorer "Scatter" view: one dot per summarized GPU job at two chosen GPU metrics (default GPU duty %
-   against SM %), drawn on a canvas. Axes, classification, colors, radius and hit lookup live in
-   jobstats-core.js. Every string from the API
-   reaches the page through textContent or setAttribute, never innerHTML. */
+/* Scatter draws one dot per job with both selected metrics.
+   jobstats-core.js supplies the axes, exclusions, colors, radius and hit lookup.
+   Every string from the API reaches the page through textContent or setAttribute, never innerHTML. */
 (function (root) {
   "use strict";
   const C = root.JobstatsCore;
@@ -54,14 +53,7 @@
       (either && k[0] === yKey && k[1] === xKey)) || null;
   }
 
-  function pairNote(xKey, yKey) {
-    const p = PAIR_NOTES.find(([x, y]) => x === xKey && y === yKey);
-    if (p) return p[2];
-    const d = diagonal(xKey, yKey);
-    return d ? d[2] : null;
-  }
-
-  function countText(sp, ax, ay) {
+  function countLine(sp, ax, ay) {
     const noValue = "no " + (ax.key === ay.key ? bare(ax) : bare(ax) + " or " + bare(ay)) + " value";
     let t = "Plotted " + C.fmtNum(sp.plotted.jobs) + " jobs, " + C.fmtGpuHours(sp.plotted.gpu_hours) + " GPU-h.";
     const parts = [];
@@ -71,12 +63,18 @@
       if (!b.jobs) continue;
       parts.push(label + " " + C.fmtNum(b.jobs) + (withHours ? " (" + C.fmtGpuHours(b.gpu_hours) + " GPU-h)" : ""));
     }
-    if (parts.length) t += " Not plotted: " + parts.join(", ") + ".";
     const out = sp.total_gpu_hours - sp.plotted.gpu_hours;
     if (sp.total_gpu_hours > 0 && out > 0) {
       t += " " + C.fmtNum(100 * out / sp.total_gpu_hours, 1) + " % of the selection's GPU-hours is not on the plot.";
     }
-    return t;
+    const line = el("div", "js-sc-count");
+    line.append(el("span", null, t));
+    if (parts.length) {
+      const details = el("details");
+      details.append(el("summary", null, "Exclusions"), el("div", null, parts.join(", ") + "."));
+      line.append(details);
+    }
+    return line;
   }
 
   function legendEl(colors) {
@@ -85,7 +83,9 @@
       const item = el("span", "js-sc-li");
       const sw = el("span", "js-sc-sw");
       sw.style.background = e.color;
-      item.append(sw, el("span", "js-sc-key", String(e.key)), el("span", "js-dim", C.fmtGpuHours(e.gpu_hours) + " GPU-h"));
+      const label = el("span", "js-sc-key", (e.user == null ? "" : e.user + " · ") + e.label);
+      label.title = label.textContent;
+      item.append(sw, label, el("span", "js-dim", C.fmtGpuHours(e.gpu_hours) + " GPU-h"));
       box.append(item);
     }
     if (colors.other_groups) {
@@ -143,7 +143,7 @@
     const ay = C.scatterAxis(opts.y) || C.scatterAxis("sm");
     const diag = diagonal(ax.key, ay.key);
     const sp = C.scatterSplit(rows, ax.key, ay.key);
-    const colors = C.scatterColors(sp.points, opts.mode);
+    const colors = C.scatterColors(sp.points, opts.mode, opts.perUser);
     let maxH = 0;
     for (const r of sp.points) if ((r.gpu_hours || 0) > maxH) maxH = r.gpu_hours;
 
@@ -152,11 +152,14 @@
     tip.setAttribute("role", "tooltip");
     const plots = el("div", "js-sc-plots");
     const notes = el("div", "js-sc-notes");
-    const pn = pairNote(ax.key, ay.key);
+    const preset = PAIR_NOTES.find(([x, y]) => x === ax.key && y === ay.key);
+    const pn = preset ? preset[2] : diag?.[2];
     // The duty/SM note talks about "the line", so it shows only where that line is drawn.
-    const dutyLine = diagonal(ax.key, ay.key) === DIAGONALS[0];
+    const dutyLine = diag === DIAGONALS[0];
     for (const n of [pn, dutyLine ? NOTES[0] : null, NOTES[1]]) if (n) notes.append(el("p", "js-hint", n));
-    container.replaceChildren(el("div", "js-sc-count", countText(sp, ax, ay)), plots, legendEl(colors), notes, tip);
+    const layoutBox = el("div", "js-sc-layout");
+    layoutBox.append(plots, legendEl(colors));
+    container.replaceChildren(countLine(sp, ax, ay), layoutBox, notes, tip);
 
     const panels = [];
     if (!sp.points.length) {
@@ -278,7 +281,7 @@
       drawHighlight(p, ctx);
     }
 
-    function showTip(p, d, cx, cy) {
+    function showTip(d, cx, cy) {
       if (!d) { tip.hidden = true; return; }
       tip.replaceChildren(...tipLines(d.row, ax, ay).map(([k, v]) => {
         const line = el("div");
@@ -288,7 +291,7 @@
       tip.hidden = false;
       const host = container.getBoundingClientRect ? container.getBoundingClientRect() : { left: 0, top: 0, width: 0 };
       const left = cx - host.left + 14;
-      tip.style.left = Math.max(0, Math.min(left, (host.width || left + 240) - 240)) + "px";
+      tip.style.left = Math.max(0, Math.min(left, (host.width || left + 240) - (tip.offsetWidth || 240))) + "px";
       tip.style.top = (cy - host.top + 14) + "px";
     }
 
@@ -316,7 +319,7 @@
             rehighlight(p);
             p.canvas.style.cursor = d ? "pointer" : "";
           }
-          showTip(p, d, last.clientX, last.clientY);
+          showTip(d, last.clientX, last.clientY);
         });
       });
       p.canvas.addEventListener("pointerleave", () => {

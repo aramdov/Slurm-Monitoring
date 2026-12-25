@@ -477,14 +477,10 @@ Legend entry: `key`, `label`, `user`, `gpu_hours`, `color`.
 `fp32`, `int`, `power_w`, `cpu_eff`; `{median, max}` or null for `cpu_mem_peak_pct`,
 `gpu_mem_peak_pct`.
 
-The page still has to:
+The page does the following with it (see `2026-12-25-jobstats-redesign-design.md`):
 
-1. Raise the `?v=` of `jobstats-core.js` in `static/jobstats.html`, and the version the asset test
-   expects. Without it a browser can keep the old core.
-2. Show `label`, not `key`, in the table (`groupCells`) and in the scatter legend. With `perUser`
-   off they are the same, so nothing is wrong until the option is added.
-3. Add one sentence to the family warning: hex ids count as numbers, and a number at the end of
-   the name is dropped.
-4. Not add the waste figures together. A job can be in several of them.
-5. Draw fewer rows. Building thousands of table rows is outside the times above. Folding the small
-   groups helps.
+1. All assets carry `?v=m10-ui`, and the asset test expects it. Raise it with every change to the core.
+2. The table and the scatter legend show `label`. `key` only identifies the row.
+3. The family warning says that hex IDs count as numbers and that a trailing number is dropped.
+4. The waste figures are never added together. A job can be in several of them, and Details says so.
+5. Small groups fold in family mode under the descending GPU-h sort. The rest come 100 at a time.

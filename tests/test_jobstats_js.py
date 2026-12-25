@@ -638,7 +638,7 @@ class JsTimeseriesTests(unittest.TestCase):
 
     def test_page_loads_charts_script_with_new_version(self):
         html = (STATIC / "jobstats.html").read_text()
-        self.assertIn('src="jobstats-charts.js?v=m9-cmp"', html)
+        self.assertIn('src="jobstats-charts.js?v=m10-ui"', html)
         self.assertNotIn("m4-3-user", html)
         self.assertLess(html.index("jobstats-core.js"), html.index("jobstats-charts.js"))
         self.assertLess(html.index("jobstats-charts.js"), html.index('src="jobstats.js'))
@@ -917,15 +917,25 @@ class JsScatterRenderTests(unittest.TestCase):
         rows = [sc_row("1"), sc_row("2", gpu_hours=4), sc_row("3", alloc_gpus=8, summary_gpus=8),
                 sc_row("4", end=None, summary_state="missing", gpu_hours=2)]
         out = self.render(rows, "return {t: texts(c), canv: byTag(c, 'canvas').length, arcs: arcs.length,"
-                                " fn: typeof h.redraw};")
+                                " reasons: byTag(c, 'details').map(texts), fn: typeof h.redraw};")
         count = [t for t in out["t"] if t.startswith("Plotted")]
         self.assertEqual(len(count), 1)
         self.assertIn("Plotted 3 jobs", count[0])
-        self.assertIn("running 1 (2.00 GPU-h)", count[0])
+        self.assertNotIn("running 1", count[0])
+        self.assertIn("running 1 (2.00 GPU-h)", " ".join(out["reasons"][0]))
+        self.assertIn("25.0 %", count[0])
         self.assertIn("% of the selection's GPU-hours is not on the plot", count[0])
         self.assertEqual(out["canv"], 1)
         self.assertEqual(out["arcs"], 3)
         self.assertEqual(out["fn"], "function")
+
+    def test_scatter_per_user_legend_shows_labels(self):
+        rows = [sc_row(str(i), user=u, name="demo-train_7") for i, u in enumerate(["alice", "bob"])]
+        labels = self.render(rows, "return texts(c);", {"mode": "family", "perUser": True})
+        self.assertNotIn("\x1f", "".join(labels))
+        self.assertEqual("".join(labels).count("demo-train_7"), 2)
+        for user in ("alice", "bob"):
+            self.assertIn(user, "".join(labels))
 
     def test_render_split_three_panels(self):
         rows = [sc_row("1"), sc_row("2", alloc_gpus=4, summary_gpus=4), sc_row("3", alloc_gpus=8, summary_gpus=8)]
@@ -1027,7 +1037,7 @@ class JsScatterAxesRenderTests(unittest.TestCase):
         self.assertAlmostEqual(out[1], sy(50))
 
     def count(self, rows, opts):
-        out = self.render(rows, "return texts(c).filter(t => t.startsWith('Plotted'));", opts)
+        out = self.render(rows, "return byTag(c, 'details').map(d => texts(d).join(' '));", opts)
         self.assertEqual(len(out), 1)
         return out[0]
 
@@ -1148,9 +1158,11 @@ class JsPageWiringTests(unittest.TestCase):
     def test_asset_versions_bumped(self):
         import re
         refs = re.findall(r'(?:src|href)="(jobstats[\w-]*\.(?:js|css)[^"]*)"', self.html)
-        self.assertEqual(len(refs), 6, refs)
+        self.assertEqual(len(refs), 7, refs)
+        self.assertIn("jobstats-ui.js?v=m10-ui", refs)
+        self.assertLess(self.html.index("jobstats-ui.js"), self.html.index('src="jobstats.js'))
         for ref in refs:
-            self.assertTrue(ref.endswith("?v=m9-cmp"), ref)
+            self.assertTrue(ref.endswith("?v=m10-ui"), ref)
 
     def test_url_keys(self):
         self.assertIn('["jobs", "groups", "scatter"]', self.js)
@@ -1187,8 +1199,8 @@ class JsPageWiringTests(unittest.TestCase):
                       "Ring and hollow mark uneven or incomplete GPUs.", " ".join(note.split()))
 
 
-# Enough DOM, fetch, location and history to run all of jobstats.js under Node. querySelector hands out one
-# element per selector; querySelectorAll finds nothing. fetch calls wait in `fetches` until respond().
+# Enough DOM, fetch, location and history to run jobstats.js under Node. Two focus targets are rebuilt
+# on redraw. Other selectors get stable elements. Fetch calls wait in `fetches` until respond().
 PAGE_STUB = r"""
 class Node {}
 function mk(tag) {
@@ -1200,7 +1212,9 @@ function mk(tag) {
     removeAttribute(k) { delete this.attrs[k]; },
     append(...k) { this.children.push(...k); }, replaceChildren(...k) { this.children = k; },
     addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
-    getBoundingClientRect() { return { width: 600, height: 20 }; }, focus() {}, select() {} });
+    getBoundingClientRect() { return { width: 600, height: 20 }; },
+    contains(x) { return x === this || this.children.some(c => c instanceof Node && c.contains(x)); },
+    focus() { document.activeElement = this; }, select() {} });
   Object.defineProperty(e, 'rows', { get() { return this.children; } });
   let head = null, bodies = null;
   Object.defineProperty(e, 'tHead', { get() { return head || (head = mk('thead')); } });
@@ -1211,7 +1225,11 @@ const els = {};
 const docListeners = {};
 global.Node = Node;
 global.document = {
-  querySelector: (s) => els[s] || (els[s] = mk(s)), querySelectorAll: () => [],
+  querySelector: (s) => s === '#js-stats button' ? els['#js-stats'].children.find(c => c.tag === 'button')
+    : s === '#js-groups .js-fold' ? els['#js-groups'].tBodies[0].children[0]?.children
+        .map(tr => tr.children[0].children[0]).find(b => b.className === 'js-fold')
+    : els[s] || (els[s] = mk(s)),
+  querySelectorAll: (s) => s === 'dialog[open]' ? Object.values(els).filter(e => e.open && e.close) : [],
   createElement: mk, createElementNS: (ns, t) => mk(t), createDocumentFragment: () => mk('#frag'),
   addEventListener(t, f) { (docListeners[t] = docListeners[t] || []).push(f); },
 };
@@ -1228,7 +1246,8 @@ const fetches = [];
 global.fetch = (url) => new Promise((resolve) => fetches.push({ url, resolve }));
 const scatterCalls = [];
 global.JobstatsCore = require(CORE);
-global.JobstatsScatter = { render(c, rows) { scatterCalls.push(rows.length); c.replaceChildren(mk('svg')); return { redraw() {} }; } };
+const scatterOpts = [];
+global.JobstatsScatter = { render(c, rows, opts) { scatterOpts.push(opts); scatterCalls.push(rows.length); c.replaceChildren(mk('svg')); return { redraw() {} }; } };
 const flush = () => new Promise((r) => setImmediate(r));
 async function respond(body, status) {
   status = status || 200;
@@ -1238,6 +1257,12 @@ async function respond(body, status) {
 }
 const $ = (s) => document.querySelector(s);
 const text = (e) => (typeof e === 'string' ? e : (e.textContent || '') + e.children.map(text).join(''));
+const fire = (e, type = 'click') => e.listeners[type].forEach(f => f({target: e}));
+const details = () => {
+  $('#js-details').showModal = () => {};
+  fire($('#js-stats').children.find(x => x.tag === 'button'));
+  return text($('#js-range-counts'));
+};
 const bodyRows = () => $('#js-jobs').tBodies[0].children.flatMap((c) => (c.tag === '#frag' ? c.children : [c])).length;
 const click = (sel, v) => $(sel).listeners.click.forEach((f) => f({ target: { closest: () => ({ dataset: { v } }) } }));
 const reset = () => $('#js-reset').listeners.click.forEach((f) => f({}));
@@ -1248,17 +1273,21 @@ const payload = (gpuOnly, extra) => Object.assign({ jobs: gpuOnly ? data.gpu : d
 """
 
 
-def run_page(body, search=""):
+def run_page(body, search="", storage=None):
     """Load jobstats.js on the stub page at `?search`, then run async `body`; it returns the result."""
     rows = explorer_rows()
     data = {"all": rows, "gpu": [r for r in rows if r["alloc_gpus"] > 0]}
+    data["storage"] = storage or {}
     script = (PAGE_STUB.replace("START_SEARCH", json.dumps(search))
               .replace("CORE", json.dumps(str(STATIC / "jobstats-core.js")))
               .replace("NOW_MS", str(NOW_S * 1000)) +
               "const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
-              "require(%s);"
+              "global.localStorage = {getItem(k) {return data.storage[k] ?? null;}, setItem(k,v) {data.storage[k] = v;}};"
+              "if (data.storage === 'blocked') Object.defineProperty(global, 'localStorage', {get() {throw Error('blocked');}});"
+              "require(%s); require(%s);"
               "(async function () { %s })().then((out) => process.stdout.write(JSON.stringify(out)),"
-              " (e) => { console.error(e); process.exit(1); });") % (json.dumps(str(STATIC / "jobstats.js")), body)
+              " (e) => { console.error(e); process.exit(1); });") % (
+                  json.dumps(str(STATIC / "jobstats-ui.js")), json.dumps(str(STATIC / "jobstats.js")), body)
     proc = subprocess.run([NODE, "-e", script], input=json.dumps(data), capture_output=True, text=True, timeout=30)
     if proc.returncode:
         raise AssertionError(proc.stderr)
@@ -1274,11 +1303,11 @@ class JsPageGpuOnlyFetchTests(unittest.TestCase):
             "const r = {}; r.urls = () => fetches.map((f) => f.url);"
             "r.first = fetches.map((f) => f.url); await respond(payload(false)); r.allRows = bodyRows();"
             "click('#js-gpus', '1'); r.afterClick = fetches.map((f) => f.url); r.pending = bodyRows();"
-            "await respond(payload(true)); r.gpuRows = bodyRows(); r.stats = text($('#js-stats'));"
+            "await respond(payload(true)); r.gpuRows = bodyRows(); r.stats = details();"
             "click('#js-gpus', '2-7'); r.afterNarrow = fetches.length;"
             "click('#js-gpus', '1'); popstate(); r.afterPop = fetches.length; r.popRows = bodyRows();"
             "reset(); r.afterReset = fetches.map((f) => f.url); r.resetRows = bodyRows();"
-            "await respond(payload(false)); r.allStats = text($('#js-stats'));"
+            "await respond(payload(false)); r.allStats = details();"
             "return [r.first, r.allRows, r.afterClick, r.pending, r.gpuRows, r.stats, r.afterNarrow, r.afterPop,"
             " r.popRows, r.afterReset, r.resetRows, r.allStats];")
         first, all_rows, after_click, pending, gpu_rows, stats, narrow, pop, pop_rows, after_reset, reset_rows, \
@@ -1503,8 +1532,13 @@ class JsCompareChartTests(unittest.TestCase):
         self.assertEqual(out, [1, 2, 0, 0])
 
     def test_peak_is_named(self):
-        text = self.render(dict(self.BODY, agg="max"), "return txt(cards[0]);")
-        self.assertIn("mean of per-GPU peaks", text)
+        cards = self.render(dict(self.BODY, agg="max"), "return cards.map(txt);")
+        self.assertNotIn("band from", " ".join(cards))
+        text, _ = run_page(CMP_PAGE + "press(find($('#js-compareview'), 'button').find(x => text(x) === 'Draw'));"
+                           "await respond(" + json.dumps(dict(self.BODY, agg="max")) + "); return text($('#js-compareview'));",
+                           "?compare=1@5,2@6&step=60&agg=max")
+        self.assertEqual(text.count("mean of per-GPU peaks"), 1)
+        self.assertEqual(text.count("band"), 1)
 
 
 CMP_PAGE = (
@@ -1610,3 +1644,296 @@ class JsComparePageTests(unittest.TestCase):
                            "await respond(list()); return [off, boxes()];")
         self.assertEqual(out[0], 0)
         self.assertGreater(out[1], 1)
+
+
+UI_PAGE = r"""
+let nextId = 100;
+const demo = (user, name = 'demo-train_7', hours = 2, state = 'COMPLETED') =>
+  ({jobid: String(++nextId), key: nextId+'@1793400000', submit: 1793400000, nodes: ['demo-node'],
+    name, user, state, alloc_gpus: 1, gpu_hours: hours, elapsed_s: hours * 3600,
+    summary_state: hours * 3600 < 60 ? 'short' : 'missing', gpu_pct: null, end: 1793403700});
+const show = (jobs, extra) => respond(payload(false, {timeseries: true, jobs, ...extra}));
+const heads = (view = 'jobs') => $('#js-' + view).tHead.rows[0].children.map(c => text(c).replace(/[▲▼]/g, ''));
+const body = $('#js-groups').tBodies[0];
+const rows = () => body.children.flatMap(c => c.tag === '#frag' ? c.children : [c]);
+const toggle = tr => body.listeners.click.forEach(f => f({target: {closest: s => s === 'tr.js-grow-row' ? tr : null}}));
+const pickColumn = key => {
+  $('#js-picker').showModal = () => {};
+  fire($('#js-columns'));
+  const box = $('#js-choices').children.map(l => l.children[0]).find(b => b.attrs.value === key);
+  box.checked = !box.checked;
+  fire(box, 'change');
+};
+"""
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class JsRedesignTests(unittest.TestCase):
+    jobs = ["", "Job ID", "Name", "User", "State", "End", "Elapsed", "GPUs", "GPU-h", "GPU %", "SM"]
+    groups = ["Group", "User", "Jobs", "GPU-h", "Share", "GPU %", "Inactive GPU-h", "TC"]
+
+    def page(self, body, search="", storage=None):
+        return run_page(UI_PAGE + body, search, storage)[0]
+
+    def test_default_columns_and_missing_duty_reason(self):
+        jobs, groups, title = self.page(
+            "await show([demo('alice','demo',0.01)]); const j = heads();"
+            "const title = $('#js-jobs').tBodies[0].children[0].children[0].children[9].attrs.title;"
+            "click('#js-view','groups'); return [j, heads('groups'), title];")
+        self.assertEqual(jobs, self.jobs)
+        self.assertEqual(groups, self.groups)
+        self.assertIn("under 60", title)
+
+    def test_two_pickers_save_and_restore(self):
+        saved = self.page("await show([]); pickColumn('nodes'); click('#js-view','groups'); pickColumn('sm'); return data.storage;")
+        self.assertEqual(len(saved), 2)
+        out = self.page("await show([]); click('#js-view','groups'); return [heads(), heads('groups')];", storage=saved)
+        self.assertIn("Node", out[0])
+        self.assertIn("SM", out[1])
+
+    def test_corrupt_blocked_and_unknown_columns(self):
+        key = "jobstats.columns.jobs"
+        for store in ("blocked", {key: "["}, {key: "{}"}, {key: '[1]'}):
+            self.assertEqual(self.page("await show([]); return heads();", storage=store), self.jobs)
+        self.assertIn("Node", self.page("await show([]); pickColumn('nodes'); return heads();", storage="blocked"))
+        self.assertEqual(self.page("await show([]); return heads();", storage={key: '["gone","nodes"]'}),
+                         ["", "Job ID", "End", "Node"])
+
+    def test_unknown_only_and_empty_choices_are_different(self):
+        check = "await show([]); click('#js-view','groups'); return [heads(), heads('groups')];"
+        for value, expected in [('["nope"]', [self.jobs, self.groups]),
+                                ('[]', [["", "Job ID", "End"], ["Group", "User", "GPU-h"]])]:
+            store = {"jobstats.columns.jobs": value, "jobstats.columns.groups": value}
+            self.assertEqual(self.page(check, storage=store), expected)
+        saved = self.page("await show([]); pickColumn('nodes'); return data.storage;",
+                          "?sort=jobid", {"jobstats.columns.jobs": '["nodes"]'})
+        self.assertEqual(self.page("await show([]); return heads();", "?sort=jobid", saved), ["", "Job ID"])
+
+    def test_drawer_close_focus_after_render(self):
+        out = self.page(
+            "await show([demo('alice')]); const result = [];"
+            "for (const [id, opener] of [['#js-filter-panel','#js-filters'],['#js-picker','#js-columns'],"
+            " ['#js-details','#js-stats button']]) {"
+            " const panel = $(id); panel.showModal = () => { panel.open = true; };"
+            " fire($(opener)); click('#js-mingh','1'); panel.open = false; fire(panel,'close');"
+            " result.push(document.activeElement === $(opener)); } return result;")
+        self.assertEqual(out, [True, True, True])
+
+    def test_history_moves_close_an_open_drawer(self):
+        out = self.page(
+            "await show([demo('alice')]); const result = [];"
+            "for (const [id, opener] of [['#js-filter-panel','#js-filters'],['#js-picker','#js-columns'],"
+            " ['#js-details','#js-stats button']]) {"
+            " const panel = $(id); panel.showModal = () => { panel.open = true; };"
+            " panel.close = () => { panel.open = false; };"
+            " for (const url of ['?job=101','?compare=1@5,2@6','?view=groups']) {"
+            "  location.search = ''; popstate(); fire($(opener)); const was = panel.open;"
+            "  location.search = url; popstate(); result.push([was,panel.open]); } } return result;")
+        self.assertEqual(out, [[True, False]] * 9)
+
+    def test_plot_options_close_on_escape_and_outside_press(self):
+        out = self.page(
+            "await show([]); const box = $('.js-options'), inside = mk('button'); box.append(inside);"
+            "const send = (type, e) => (docListeners[type] || []).forEach(f => f(e)); const result = [];"
+            "box.open = true; send('pointerdown',{target:inside}); result.push(box.open);"
+            "send('keydown',{key:'a',target:inside}); result.push(box.open);"
+            "send('pointerdown',{target:mk('main')}); result.push(box.open);"
+            "box.open = true; inside.focus(); send('keydown',{key:'Escape',target:inside});"
+            "result.push(box.open, document.activeElement === $('.js-options summary')); return result;",
+            "?view=scatter")
+        self.assertEqual(out, [True, True, False, False, True])
+
+    def test_sacct_time_shows_only_with_its_rows(self):
+        out = self.page(
+            "const slot = $('#js-updated'), d = payload(false); const state = () => [text(slot) !== '', bodyRows() > 0];"
+            "await respond({...d, stale:true, sacct_at:d.generated_at - 180000}); const result = [state()];"
+            "click('#js-range','30d'); result.push(state(), slot.className); await respond({error:'demo'},500);"
+            "result.push(state()); click('#js-range','7d'); result.push(state());"
+            "await respond({error:'demo'},500); result.push(state()); return result;")
+        self.assertEqual(out, [[True, True], [False, False], "last-updated", [False, False], [True, True], [True, True]])
+
+    def test_details_counts_have_separators(self):
+        out = self.page("await show([], {counts:{ok:18936,short:12122,none:4927,missing:1000,invalid:0,other:0,"
+                        "not_started:2345}}); return details();")
+        for count in ("18,936", "12,122", "4,927", "1,000", "2,345"):
+            self.assertIn(count, out)
+
+    def test_mixed_groups_sort_by_most_frequent_user(self):
+        out = self.page(
+            "await show([demo('bob','demo-a'),demo('alice','demo-a'),demo('bob','demo-a'),"
+            " demo('bob','demo-b'),demo('alice','demo-b'),demo('alice','demo-c',6)]);"
+            "return rows().map(r => text(r.children[0]).slice(2));", "?view=groups&gsort=users&gdir=asc")
+        self.assertEqual(out, ["demo-c", "demo-b", "demo-a"])
+
+    def test_frame_and_message_severity(self):
+        out = self.page(
+            "const box = $('#js-jobs-wrap'), msg = $('#js-msg'); const first = box.hidden;"
+            "await show([demo('alice')],{truncated:true,total:20}); const warn = [box.hidden,msg.className];"
+            "click('#js-range','30d'); const pending = box.hidden; await respond({error:'demo'},500);"
+            "return [first,warn,pending,box.hidden,msg.className];")
+        self.assertEqual(out, [True, [False, "js-msg warn"], True, True, "js-msg bad"])
+
+    def test_missing_duty_keeps_number_slot(self):
+        out = self.page(
+            "await show([demo('alice'), {...demo('bob'),summary_state:'ok',gpu_pct:60}]);"
+            "return $('#js-jobs').tBodies[0].children[0].children.map(r => {"
+            " const slot = r.children[9].children[0].children[0]; return [slot.className,text(slot)]; });")
+        self.assertCountEqual(out, [["js-bv", "—"], ["js-bv", "60.0%"]])
+
+    def test_remove_column_rechecks_width_before_expanding_names(self):
+        widths = self.page(
+            "const box = $('#js-jobs-wrap'), table = $('#js-jobs'); let wide = false;"
+            "box.clientWidth = 1000;"
+            "box.classList.toggle = (key,on) => { if (key === 'js-wide') wide = on; };"
+            "box.classList.remove = key => { if (key === 'js-wide') wide = false; };"
+            "Object.defineProperty(table,'offsetWidth',{get: () => 1000 + (wide ? 130 : 0) +"
+            " (heads().includes('Node') ? 100 : 0)});"
+            "await show([demo('alice')]); const initial = wide; pickColumn('nodes');"
+            "const added = wide; pickColumn('nodes'); return [initial,added,wide];")
+        self.assertEqual(widths, [False, True, False])
+
+    def test_job_source_note(self):
+        note = self.page("await respond({job:{...demo('alice'),summary_state:'ok'},timeseries:true});"
+                         "return text($('#js-jobview'));", "?job=101")
+        self.assertIn("Time series come from Prometheus", note)
+
+    def test_sort_reveals_without_saving(self):
+        out = self.page("await show([]); const j = heads(); pickColumn('dram'); click('#js-view','groups');"
+                        "const g = heads('groups'); pickColumn('failed'); return [j,g,data.storage];", "?sort=tc&gsort=sm")
+        self.assertIn("TC", out[0])
+        self.assertIn("SM", out[1])
+        self.assertNotIn("tc", json.loads(out[2]["jobstats.columns.jobs"]))
+        self.assertNotIn("sm", json.loads(out[2]["jobstats.columns.groups"]))
+
+    def test_per_user_labels_toggle_and_scatter(self):
+        out = self.page(
+            "await show([demo('alice'), demo('bob')]); const initial = rows().map(text);"
+            "toggle(rows()[1]); const expanded = rows().map(text); toggle(rows()[1]); const closed = rows().length;"
+            "click('#js-view','scatter'); const url = location.search; popstate(); click('#js-view','groups');"
+            "$('#js-per').checked = false; fire($('#js-per'),'change');"
+            "return [initial, expanded, closed, url, scatterOpts[0].perUser, location.search, rows().map(text)];",
+            "?view=groups&per=1&by=family")
+        initial, expanded, closed, url, per, after, merged = out
+        self.assertEqual(len(initial), 2)
+        for row, user in zip(initial, ["alice", "bob"]):
+            self.assertEqual(row.count("demo-train_7"), 1)
+            self.assertIn(user, row)
+            self.assertNotIn("\x1f", row)
+        self.assertEqual(len(expanded), 3)
+        self.assertIn("bob", expanded[2])
+        self.assertIn("Coverage", expanded[2])
+        self.assertEqual(closed, 2)
+        self.assertIn("per=1", url)
+        self.assertTrue(per)
+        self.assertNotIn("per=", after)
+        self.assertEqual(len(merged), 1)
+        self.assertIn("2 users", merged[0])
+
+    def test_fold_only_small_family_tail(self):
+        start = ("await show([demo('alice','demo-a',1),demo('alice','demo-b',0.5),demo('alice','demo-c',0)]);")
+        out = self.page(start + "const a = rows().map(text); fire(rows()[1].children[0].children[0]);"
+                        "return [a, text(body), location.search];", "?view=groups&by=family")
+        self.assertEqual(len(out[0]), 2)
+        self.assertIn("2 smaller groups, 0.50 GPU-h", out[0][1])
+        self.assertIn("demo-c", out[1])
+        self.assertEqual(out[2], "?view=groups&by=family")
+        for query in ("", "&by=array", "&by=family&gdir=asc", "&by=family&gsort=jobs"):
+            self.assertEqual(self.page(start + "return rows().length;", "?view=groups" + query), 3)
+        one = self.page(start + "return text(body);", "?view=groups&by=family&q=demo-b")
+        self.assertIn("demo-b", one)
+        self.assertNotIn("smaller groups", one)
+
+    def test_more_button_names_the_folded_groups(self):
+        out = self.page("const big = Array.from({length: 101}, (_, i) => demo('alice', 'demo-' + String.fromCharCode("
+                        "97 + Math.floor(i / 26), 97 + i % 26), 5));"
+                        "await show(big.concat(demo('alice','tiny-a',0.5), demo('alice','tiny-b',0.5)));"
+                        "return text($('#js-more'));", "?view=groups&by=family")
+        self.assertEqual(out, "Show 100 more groups (1 left, then 2 under 1 GPU-h)")
+
+    def test_fold_button_keeps_focus_in_both_directions(self):
+        out = self.page(
+            "await show([demo('alice','demo-a',1),demo('alice','demo-b',0.5),demo('alice','demo-c',0)]);"
+            "const button = () => rows()[1].children[0].children[0];"
+            "const press = () => { button().focus(); fire(button());"
+            " return [document.activeElement === button(),button().attrs['aria-expanded']]; };"
+            "return [press(),press()];", "?view=groups&by=family")
+        self.assertEqual(out, [[True, "true"], [True, "false"]])
+
+    def test_share_before_search_and_truncation(self):
+        out = self.page("await show([demo('alice'),demo('bob')], {truncated:true,total:99});"
+                        "const h = $('#js-groups').tHead.rows[0].children[4];"
+                        "return [text(h),h.attrs.title,text(rows()[0].children[4])];", "?view=groups&q=user:alice")
+        self.assertIn("Share*", out[0])
+        self.assertIn("truncated", out[1])
+        self.assertEqual(float(out[2].strip("%")), 50)
+
+    def test_failed_and_short_inline(self):
+        line = self.page("await show([demo('alice','demo',2,'FAILED'),demo('bob','demo',0.01,'NODE_FAIL')]);"
+                         "return text(rows()[0].children[2]);", "?view=groups")
+        self.assertEqual(line, "2 · 2 failed · 1 short")
+
+    def test_hidden_chips_remove_without_clearing_search(self):
+        out = self.page("await show([]); const box = $('#js-active'); const labels = box.children.map(text);"
+                        "for (const b of [...box.children]) fire(b); return [labels,location.search,box.children.length];",
+                        "?gpus=1&mingh=10&metric=sm&below=40&above=5&q=demo")
+        self.assertEqual(len(out[0]), 4)
+        self.assertNotIn("demo", "".join(out[0]))
+        self.assertIn("SM", "".join(out[0]))
+        self.assertEqual(out[1:], ["?q=demo&metric=sm", 0])
+
+    def test_chip_removal_focus_survives_refetch(self):
+        out = self.page(
+            "await show([]); const box = $('#js-active');"
+            "const remove = i => { const b = box.children[i]; b.focus(); fire(b); };"
+            "const index = () => box.children.indexOf(document.activeElement);"
+            "remove(1); const middle = index(); remove(2); const last = index();"
+            "remove(0); const pending = index(); await respond(payload(false)); const loaded = index();"
+            "remove(0); return [middle,last,pending,loaded,document.activeElement === $('#js-filters')];",
+            "?gpus=1&mingh=10&below=40&above=5")
+        self.assertEqual(out, [1, 1, 0, 0, True])
+
+    def test_stale_text_and_reload(self):
+        out = self.page("const d = payload(false); const slot = $('#js-updated');"
+                        "await respond({...d, stale:true, sacct_at:d.generated_at - 180000});"
+                        "const old = [text(slot),slot.className]; fire($('#js-reload')); await respond(d);"
+                        "return [...old,text(slot),slot.className,fetches.map(f=>f.url)];")
+        self.assertRegex(out[0], r"^sacct at \d\d:\d\d:\d\d \(3 min old, could not refresh\)$")
+        self.assertIn("bad", out[1])
+        self.assertRegex(out[2], r"^sacct at \d\d:\d\d:\d\d$")
+        self.assertNotIn("bad", out[3])
+        self.assertNotIn("fresh=", out[4][0])
+        self.assertIn("fresh=1", out[4][1])
+
+    def test_over_requesting_ranks_by_hours_and_marks_low_tc(self):
+        out = self.page(
+            "const job = (name,h,tc) => ({...demo('alice',name,h), alloc_gpus:2, gpu_hours:2*h, summary_state:'ok',"
+            " summary_gpus:2, low_duty_gpus:1, field_gpus:{tc:2}, tc});"
+            "await show([job('demo-fast',1,2), job('demo-fast',1,2), job('demo-long',4,1)]);"
+            "return rows().map(r => [text(r.children[0]),text(r.children[8]),r.children[7].className]);",
+            "?view=groups&gsort=over_h")
+        self.assertIn("demo-long", out[0][0])
+        self.assertEqual([r[1] for r in out], ["4.00 / 1", "2.00 / 2"])
+        self.assertIn("js-low-tc", out[0][2])
+        self.assertNotIn("js-low-tc", out[1][2])
+
+    def test_job_shortcut_only_with_series(self):
+        for available in (True, False):
+            text, count = self.page(
+                "await respond({job:demo('alice'),timeseries:" + json.dumps(available) + "});"
+                "return [text($('#js-jobview')),fetches.length];", "?job=101")
+            self.assertEqual("Time series ↓" in text, available)
+            self.assertEqual(count, 1)
+
+    def test_group_work_per_keystroke(self):
+        out = self.page(
+            "let grouped=0, summed=0, cells=0; const C = JobstatsCore, group=C.groupRows, sum=C.totalGpuHours;"
+            "C.groupRows = (...args) => { grouped++; return group(...args); };"
+            "C.totalGpuHours = rows => { summed++; return sum(rows); };"
+            "document.createElement = tag => { if(tag==='td') cells++; return mk(tag); };"
+            "const name = i => 'demo-' + String.fromCharCode(97+i%26,97+Math.floor(i/26)%26);"
+            "const jobs = Array.from({length:30000}, (_,i) => demo('alice',name(i),i<120?2:0.005));"
+            "await show(jobs); cells=0; $('#js-q').value='demo'; fire($('#js-q'),'input');"
+            "await new Promise(r=>setTimeout(r,180)); const first=cells; toggle(rows()[0]);"
+            "return [grouped,summed,first];", "?view=groups&by=family")
+        self.assertEqual(out[:2], [3, 1])
+        self.assertEqual(out[2], 800)

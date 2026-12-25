@@ -28,7 +28,6 @@
     const drawn = body.jobs.filter((j) => j.points.length);
     const span = Math.max(1, ...(drawn.length ? drawn : body.jobs).map((j) => j.span_s));
     const axis = C.tsTimeAxis(span);
-    const what = body.agg === "max" ? "mean of per-GPU peaks" : "mean across GPUs";
     let width = 0, charts = [];
 
     function card(job, i) {
@@ -36,7 +35,7 @@
       const head = div("js-ts-head");
       const n = job.gpus_expected;
       head.append(div("js-ts-title", job.jobid + (job.row ? "  " + job.row.name : "")),
-                  div("js-ts-unit", n > 1 ? n + " GPUs, " + what + ", band from lowest to highest GPU"
+                  div("js-ts-unit", n > 1 ? n + " GPUs"
                     : n === 1 ? "1 GPU" + (body.agg === "max" ? ", peaks" : "") : ""));
       box.append(head);
       const notes = C.compareNotes(job, body.step_s);

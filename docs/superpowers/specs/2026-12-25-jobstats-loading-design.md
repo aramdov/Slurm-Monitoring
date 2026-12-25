@@ -424,6 +424,10 @@ in `static/jobstats.js`. Tests: `tests/test_jobstats_cache.py` (44).
 6. **The stale label** reads `(N min old, could not refresh)`. sacct may have failed for another reason
    than being busy. A failed refresh logs its reason.
 
+7. **The sacct time follows the rows.** `render()` writes the label and `clearTables()` empties it. After a
+   failed switch to another range the header no longer shows the time of the old range. `reload()` calls
+   `render()` before `load()`, so a range still in memory shows its rows and time during the refresh.
+
 Checked on live data: a 7.3 d range, then widened to 9 d. The extra chunk returned 108 IDs that the store
 already had. 34 of them came back as an older, `REQUEUED` run, and all 34 kept their current run. After a
 delta and a Reload, all 46,158 rows equaled one full 9 d query, apart from `elapsed_s` and `gpu_hours`.
